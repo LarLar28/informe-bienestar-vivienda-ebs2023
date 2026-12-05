@@ -1,0 +1,17 @@
+# Normalizacion de fin de linea: LF en el repositorio, nativo en el checkout
+* text=auto
+
+# Codigo y texto
+*.R      text diff=r
+*.Rmd    text
+*.tex    text
+*.csv    text
+*.md     text
+
+# Binarios: nunca normalizar ni intentar diff textual
+*.rds    binary
+*.png    binary
+*.pdf    binary
+*.html   binary
+*.dta    binary
+*.xlsx   binary

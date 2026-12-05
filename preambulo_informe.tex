@@ -1,0 +1,192 @@
+% ==============================================================================
+% Preámbulo LaTeX (XeLaTeX) — Informe Técnico Final Hito II
+% Consultoría Estadística II (IES-423) · Universidad Católica del Maule
+% Contraparte: Constructora e Inmobiliaria Independencia
+% ==============================================================================
+
+% Idioma gestionado por Pandoc (lang: es-CL) para evitar colisión babel/polyglossia.
+\usepackage{xcolor}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{longtable}
+\usepackage{array}
+\usepackage{multirow}
+\usepackage{wrapfig}
+\usepackage{float}
+\usepackage{placeins}
+\usepackage{colortbl}
+\usepackage{pdflscape}
+\usepackage{threeparttable}
+\usepackage{threeparttablex}
+\usepackage{makecell}
+\usepackage{amsmath,amssymb}
+\usepackage{microtype}
+\usepackage{setspace}
+\usepackage{titlesec}
+\usepackage{fancyhdr}
+\usepackage{caption}
+\usepackage{newunicodechar}
+\usepackage[most]{tcolorbox}
+\usepackage{enumitem}
+\usepackage{tikz}
+\usepackage{needspace}
+
+% --- Paleta institucional coherente con Presentacion_Hito_II.tex y Brief/EDA ---
+\definecolor{verdeosc}{HTML}{0D4A3A}
+\definecolor{verde}{HTML}{007F60}
+\definecolor{lima}{HTML}{B5C700}
+\definecolor{tinta}{HTML}{24333B}
+\definecolor{humo}{HTML}{EDF1F0}
+\definecolor{granate}{HTML}{8C2B3A}
+\definecolor{gris}{HTML}{6B7A80}
+\definecolor{bordetabla}{HTML}{7A8B90}
+\definecolor{bar2}{HTML}{0E4F3D}
+\definecolor{bar3}{HTML}{125A45}
+\definecolor{bar4}{HTML}{007455}
+\definecolor{bar5}{HTML}{0D8062}
+\definecolor{bar6}{HTML}{1F8C6E}
+\definecolor{bar7}{HTML}{5E9E87}
+\definecolor{bar8}{HTML}{84B5A3}
+\definecolor{bar9}{HTML}{AACBC0}
+\definecolor{bar10}{HTML}{CEDFD9}
+\definecolor{bar11}{HTML}{DFEBE7}
+
+% --- Mapeo seguro de caracteres Unicode matemáticos en tablas y texto ---
+\newunicodechar{≥}{\ensuremath{\ge}}
+\newunicodechar{≤}{\ensuremath{\le}}
+\newunicodechar{−}{\ensuremath{-}}
+\newunicodechar{×}{\ensuremath{\times}}
+\newunicodechar{α}{\ensuremath{\alpha}}
+\newunicodechar{δ}{\ensuremath{\delta}}
+\newunicodechar{ρ}{\ensuremath{\rho}}
+\newunicodechar{β}{\ensuremath{\beta}}
+\newunicodechar{₁}{\ensuremath{_1}}
+\newunicodechar{₂}{\ensuremath{_2}}
+\newunicodechar{₃}{\ensuremath{_3}}
+\newunicodechar{₄}{\ensuremath{_4}}
+\newunicodechar{₀}{\ensuremath{_0}}
+\newunicodechar{ₖ}{\ensuremath{_k}}
+\newunicodechar{²}{\ensuremath{^2}}
+\newunicodechar{°}{\textdegree{}}
+
+% --- Tipografía, interlineado y color base ---
+\setstretch{1.06}
+\color{tinta}
+\setlength{\parskip}{3.5pt}
+\setlength{\parindent}{0pt}
+\setlist{nosep, leftmargin=1.4em, itemsep=2pt, topsep=2pt}
+
+% --- Enlaces sobrios ---
+\AtBeginDocument{%
+  \renewcommand{\contentsname}{Índice general}%
+  \renewcommand{\listtablename}{Lista de tablas}%
+  \renewcommand{\listfigurename}{Lista de figuras}%
+  \hypersetup{
+    colorlinks=true,
+    linkcolor=verdeosc,
+    urlcolor=verde,
+    citecolor=verdeosc,
+    pdftitle={Deficiencias habitacionales y satisfacción con la vivienda: evidencia nacional para orientar prioridades en el Maule (EBS 2023)},
+    pdfauthor={Germán Lara, Jorge Correa y Martín Reyes}
+  }%
+  \urlstyle{same}%
+}
+
+% --- Desactivar el \maketitle estándar de Pandoc (se usa portada institucional) ---
+\renewcommand{\maketitle}{}
+
+% --- Encabezados y pies de página (fancyhdr) ---
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\scriptsize\color{gris}UCM $\cdot$ Ingeniería en Estadística $\cdot$ IES-423 Consultoría Estadística II}
+\fancyhead[R]{\scriptsize\color{gris}Deficiencias habitacionales y satisfacción con la vivienda (EBS 2023)}
+\fancyfoot[R]{\footnotesize\bfseries\color{verdeosc}\thepage}
+\renewcommand{\headrulewidth}{0.45pt}
+\renewcommand{\headrule}{\hbox to\headwidth{\color{verde}\leaders\hrule height \headrulewidth\hfill}}
+\renewcommand{\footrulewidth}{0.25pt}
+\renewcommand{\footrule}{\hbox to\headwidth{\color{humo}\leaders\hrule height \footrulewidth\hfill}}
+\setlength{\headheight}{18pt}
+
+% --- Estilo de secciones y subsecciones (titlesec) ---
+\titleformat{\section}
+  {\Needspace{5\baselineskip}\normalfont\large\bfseries\color{verdeosc}}
+  {\thesection.}{0.5em}{}
+  [\vspace{1.5pt}{\color{verde}\titlerule[0.65pt]}]
+\titlespacing*{\section}{0pt}{11pt}{5pt}
+
+\titleformat{\subsection}
+  {\Needspace{4\baselineskip}\normalfont\normalsize\bfseries\color{verde}}
+  {\thesubsection}{0.5em}{}
+\titlespacing*{\subsection}{0pt}{8pt}{3pt}
+
+\titleformat{\subsubsection}
+  {\Needspace{3\baselineskip}\normalfont\small\bfseries\color{tinta}}
+  {\thesubsubsection}{0.5em}{}
+\titlespacing*{\subsubsection}{0pt}{6pt}{2pt}
+
+% --- Leyendas limpias sin duplicación de "Cuadro/Tabla X:" ni "Figura X:" ---
+\captionsetup[table]{%
+  labelformat=empty,
+  font={small,bf},
+  justification=raggedright,
+  singlelinecheck=false,
+  skip=4pt
+}
+\captionsetup[figure]{%
+  labelformat=empty,
+  font={small},
+  justification=raggedright,
+  singlelinecheck=false,
+  skip=4pt
+}
+
+% --- Mejor ajuste de tablas con bordes completos ---
+\renewcommand{\arraystretch}{1.15}
+\arrayrulecolor{bordetabla}
+\setlength{\arrayrulewidth}{0.45pt}
+\setlength{\LTpre}{4pt}
+\setlength{\LTpost}{6pt}
+\setlength{\abovetopsep}{2pt}
+\setlength{\belowbottomsep}{2pt}
+\setlength{\textfloatsep}{8pt plus 2pt minus 2pt}
+\setlength{\floatsep}{6pt plus 2pt minus 2pt}
+\setlength{\intextsep}{8pt plus 2pt minus 2pt}
+
+% --- Cajas ejecutivas (tcolorbox) ---
+\newtcolorbox{cajaejecutiva}[1]{%
+  colback=humo,
+  colframe=verdeosc,
+  coltitle=white,
+  colbacktitle=verdeosc,
+  fonttitle=\bfseries\small,
+  title={#1},
+  boxrule=0.6pt,
+  leftrule=3pt,
+  arc=2pt,
+  left=7pt, right=7pt, top=5pt, bottom=5pt,
+  before skip=6pt, after skip=6pt,
+  breakable
+}
+
+\newtcolorbox{cajaalerta}[1]{%
+  colback=humo,
+  colframe=granate,
+  coltitle=white,
+  colbacktitle=granate,
+  fonttitle=\bfseries\small,
+  title={#1},
+  boxrule=0.6pt,
+  leftrule=3pt,
+  arc=2pt,
+  left=7pt, right=7pt, top=5pt, bottom=5pt,
+  before skip=6pt, after skip=6pt,
+  breakable
+}
+
+% --- Sangría francesa para referencias APA 7 ---
+\newenvironment{referenciasapa}{%
+  \par\small%
+  \setlength{\parindent}{-1.5em}%
+  \setlength{\leftskip}{1.5em}%
+  \setlength{\parskip}{3pt}%
+}{\par\normalsize}

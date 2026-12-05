@@ -1,0 +1,27 @@
+# ==============================================================================
+# .gitignore
+#
+# Se versiona solo la entrada (microdatos originales) y lo necesario para
+# compilar el informe. Todo lo derivado — base depurada, caches, tablas,
+# figuras, PDF, HTML — lo regenera el propio .Rmd al compilar.
+# ==============================================================================
+
+# 1) Ignorar todo por defecto
+*
+
+# 2) Excepciones: lo unico que se versiona
+!.gitignore
+!.gitattributes
+!README.md
+
+# Informe fuente
+!Informe_Bienestar_Vivienda.Rmd
+
+# Microdatos originales de entrada (EBS 2023) y su libro de codigos
+!Base de datos EBS 2023.dta
+!Libro_de_codigos_EBS_2023.xlsx
+
+# Recursos necesarios para compilar el PDF
+!preambulo_informe.tex
+!Escudo_UCM.png
+!independencia.png
