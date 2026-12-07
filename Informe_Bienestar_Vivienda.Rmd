@@ -75,9 +75,21 @@ num <- function(x, d = 2) formatC(x, format = "f", digits = d, decimal.mark = ",
 num_sig <- function(x, d = 2) paste0(ifelse(x >= 0, "+", ""), num(x, d))
 ent <- function(x) formatC(as.integer(round(x)), format = "d", big.mark = " ")
 
-# Valor p con 2 decimales y coma decimal: nunca se imprime 0,00.
-formato_p <- function(p) ifelse(p < 0.01, "< 0,01", num(p, 2))
-formato_p_txt <- function(p) ifelse(p < 0.01, "< 0,01", paste0("= ", num(p, 2)))
+# Valor p con 2 decimales y coma decimal: nunca se imprime 0,00. En la frontera de
+# decision -es decir, siempre que 2 decimales imprimirian exactamente 0,05- se usan
+# 4 decimales, para que el valor mostrado nunca quede ambiguo frente a la decision
+# declarada en la misma fila.
+num_p <- function(p) ifelse(abs(p - 0.05) < 0.005, num(p, 4), num(p, 2))
+formato_p <- function(p) ifelse(p < 0.01, "< 0,01", num_p(p))
+formato_p_txt <- function(p) ifelse(p < 0.01, "< 0,01", paste0("= ", num_p(p)))
+
+# Extremo de intervalo de confianza (y diferencia con signo) con 2 decimales y coma
+# decimal: cuando redondearia exactamente al valor nulo de referencia (1 para OR; 0 para
+# diferencias, EMP y coeficientes en escala logit) se emplean 4 decimales, evitando que
+# el intervalo impreso contradiga o vuelva ambigua la decision estadistica.
+num_ic     <- function(x, nulo = 0) ifelse(abs(x - nulo) < 0.005, num(x, 4), num(x, 2))
+num_sig_ic <- function(x, nulo = 0) ifelse(abs(x - nulo) < 0.005, num_sig(x, 4), num_sig(x, 2))
+fmt_ic_par <- function(inf, sup, nulo = 0) paste0("[", num_ic(inf, nulo), "; ", num_ic(sup, nulo), "]")
 
 # Restauracion de tildes y enes en etiquetas de presentacion (sin alterar niveles internos).
 mapa_tildes <- c(
@@ -98,7 +110,6 @@ tabla <- function(x, titulo, alinear = NULL,
                   nota = "Elaboración propia a partir de EBS 2023.",
                   larga = FALSE, tamano = NULL, anchos = NULL, convertir_dec = TRUE,
                   fija = FALSE) {
-  nota_fija <- "Elaboración propia a partir de EBS 2023."
   if (is.null(alinear)) {
     alinear <- ifelse(vapply(x, is.numeric, logical(1)), "r", "l")
   }
@@ -130,7 +141,7 @@ tabla <- function(x, titulo, alinear = NULL,
         out <- column_spec(out, col_j, width = w_j,
                            border_left = (col_j == 1L), border_right = (col_j == ncol(x)))
       }
-      out <- footnote(out, general = nota_fija, general_title = "Fuente: ",
+      out <- footnote(out, general = nota, general_title = "Fuente: ",
                       footnote_as_chunk = TRUE, threeparttable = FALSE)
     } else {
       pos_opt <- if (fija) "HOLD_position" else "hold_position"
@@ -146,15 +157,17 @@ tabla <- function(x, titulo, alinear = NULL,
         out <- column_spec(out, col_j, width = w_j,
                            border_left = (col_j == 1L), border_right = (col_j == ncol(x)))
       }
-      out <- footnote(out, general = nota_fija, general_title = "Fuente: ",
+      out <- footnote(out, general = nota, general_title = "Fuente: ",
                       footnote_as_chunk = TRUE, threeparttable = TRUE)
     }
+    out <- .decorar_tabla_nav(out, titulo, latex = TRUE)
   } else {
     out <- kbl(x, caption = titulo, align = alinear, row.names = FALSE) |>
       kable_styling(bootstrap_options = c("bordered", "condensed"),
                     full_width = FALSE, position = "left") |>
       row_spec(0, bold = TRUE, background = "#0D4A3A", color = "white") |>
-      footnote(general = nota_fija, general_title = "Fuente: ", footnote_as_chunk = TRUE)
+      footnote(general = nota, general_title = "Fuente: ", footnote_as_chunk = TRUE)
+    out <- .decorar_tabla_nav(out, titulo, latex = FALSE)
   }
   out
 }
@@ -185,16 +198,217 @@ orden_anexo <- c("variables", "faltantes", "completos", "cascada", "upm",
                  "waldpo", "cortesdiseno",
                  "cortesfinal", "waldfinal", "orprop", "orumbral", "deltalib",
                  "empic",
-                 "particion3b", "regiones", "interacciones",
+                 "particion3b", "regiones", "ampliado", "interacciones", "sensprio",
                  "glosario", "entorno")
 
-tb <- function(id) ifelse(id %in% orden_anexo,
-                          paste0("A", match(id, orden_anexo)),
-                          as.character(match(id, orden_tablas)))
+tb <- function(id) {
+  val <- ifelse(id %in% orden_anexo,
+                paste0("A", match(id, orden_anexo)),
+                as.character(match(id, orden_tablas)))
+  if (length(id) == 1L) structure(val, nav_tipo = "tab", nav_key = id) else val
+}
 
 orden_figuras <- c("umbrales", "emp", "xgboost", "ranking",
                    "mapasat", "mapappo", "mapaxgb", "maule")
-fg <- function(id) match(id, orden_figuras)
+fg <- function(id) {
+  val <- as.character(match(id, orden_figuras))
+  if (length(id) == 1L) structure(val, nav_tipo = "fig", nav_key = id) else val
+}
+
+# ==============================================================================
+# MARCADORES INTERNOS DE IDA Y VUELTA (TABLAS PRINCIPALES, FIGURAS Y ANEXOS)
+# Enlaza todas las menciones de tablas (1..17 y A1..A27) y figuras (1..8) hacia su
+# destino exacto, e inserta en cada tabla del Anexo enlaces de retorno a todas las
+# subsecciones del cuerpo donde fue citada, sin alterar CSV ni listas iniciales.
+# ==============================================================================
+.nav <- new.env(parent = emptyenv())
+.nav$cola_sec <- list()
+.nav$cnt_sec  <- list()
+.nav$citas    <- list()
+
+.init_nav <- function() {
+  ruta <- tryCatch(knitr::current_input(), error = function(e) NULL)
+  if (is.null(ruta) || !nzchar(ruta) || !file.exists(ruta)) ruta <- "Informe_Bienestar_Vivienda.Rmd"
+  if (!file.exists(ruta)) return(invisible(NULL))
+  lns <- readLines(ruta, encoding = "UTF-8", warn = FALSE)
+  s1 <- 0L; s2 <- 0L; sec <- "Resumen"; en_ch <- FALSE
+  for (ln in lns) {
+    if (grepl("^```\\{r", ln)) { en_ch <- TRUE; next }
+    if (en_ch && grepl("^```\\s*$", ln)) { en_ch <- FALSE; next }
+    if (!en_ch) {
+      if (grepl("^# +", ln)) {
+        if (grepl("\\{\\.unnumbered\\}", ln)) {
+          sec <- if (grepl("^# +Anexo", ln)) "Anexo" else "Resumen"
+        } else {
+          s1 <- s1 + 1L; s2 <- 0L; sec <- as.character(s1)
+        }
+      } else if (grepl("^## +", ln) && !grepl("\\{\\.unnumbered\\}", ln)) {
+        s2 <- s2 + 1L; sec <- paste0(s1, ".", s2)
+      }
+      m <- gregexpr('tb\\("([^"]+)"\\)', ln, perl = TRUE)
+      hits <- regmatches(ln, m)[[1]]
+      if (length(hits) > 0L) {
+        keys <- sub('^tb\\("([^"]+)"\\)$', "\\1", hits)
+        for (k in keys) .nav$cola_sec[[k]] <- c(.nav$cola_sec[[k]], sec)
+      }
+    }
+  }
+  invisible(NULL)
+}
+.init_nav()
+
+.inline_prev <- knitr::knit_hooks$get("inline")
+knitr::knit_hooks$set(inline = function(x) {
+  tipo <- attr(x, "nav_tipo")
+  if (!is.null(tipo)) {
+    id  <- as.character(x)
+    key <- attr(x, "nav_key")
+    if (identical(tipo, "tab")) {
+      k <- if (is.null(.nav$cnt_sec[[key]])) 1L else .nav$cnt_sec[[key]] + 1L
+      .nav$cnt_sec[[key]] <- k
+      sec_k <- if (length(.nav$cola_sec[[key]]) >= k) .nav$cola_sec[[key]][k] else "1"
+      anc <- sprintf("ret-%s-%d", id, k)
+      if (!identical(sec_k, "Anexo")) {
+        .nav$citas[[id]] <- rbind(.nav$citas[[id]],
+                                  data.frame(sec = sec_k, anc = anc, stringsAsFactors = FALSE))
+        if (knitr::is_latex_output()) {
+          return(sprintf("\\hypertarget{%s}{}\\hyperlink{tab-%s}{%s}", anc, id, id))
+        } else {
+          return(sprintf("<a id='%s'></a><a href='#tab-%s'>%s</a>", anc, id, id))
+        }
+      }
+      if (knitr::is_latex_output()) return(sprintf("\\hyperlink{tab-%s}{%s}", id, id))
+      return(sprintf("<a href='#tab-%s'>%s</a>", id, id))
+    }
+    if (identical(tipo, "fig")) {
+      if (knitr::is_latex_output()) return(sprintf("\\hyperlink{fig-%s}{%s}", id, id))
+      return(sprintf("<a href='#fig-%s'>%s</a>", id, id))
+    }
+  }
+  .inline_prev(x)
+})
+
+.plot_prev <- knitr::knit_hooks$get("plot")
+knitr::knit_hooks$set(plot = function(x, options) {
+  res <- .plot_prev(x, options)
+  cap <- options$fig.cap
+  if (!is.null(cap) && length(cap) == 1L && grepl("^Figura +[0-9]+\\.", cap)) {
+    fid <- sub("^Figura +([0-9]+)\\..*$", "\\1", cap)
+    if (knitr::is_latex_output()) {
+      res <- sub("(\\\\begin\\{figure\\}(\\[[^]]*\\])?)",
+                 paste0("\\1\\\\hypertarget{fig-", fid, "}{}"), res)
+    } else {
+      res <- paste0("<div id='fig-", fid, "'></div>\n", res)
+    }
+  }
+  res
+})
+
+.enlazar_refs_texto <- function(s, latex = TRUE) {
+  mk_lnk <- function(pref, id) {
+    if (latex) sprintf("\\protect\\hyperlink{%s-%s}{%s}", pref, id, id)
+    else sprintf("<a href='#%s-%s'>%s</a>", pref, id, id)
+  }
+  reemplazar_lista <- function(txt, patron, pref) {
+    m <- gregexpr(patron, txt, perl = TRUE)
+    hits <- regmatches(txt, m)[[1]]
+    if (!length(hits)) return(txt)
+    nuevos <- vapply(hits, function(h) {
+      cab <- sub("^((?:Tablas|Figs\\.|Figuras)\\s+).*$", "\\1", h, perl = TRUE)
+      resto <- substring(h, nchar(cab) + 1L)
+      partes <- strsplit(resto, ",\\s*")[[1]]
+      paste0(cab, paste(vapply(partes, function(p) mk_lnk(pref, p), character(1)), collapse = ", "))
+    }, character(1))
+    regmatches(txt, m) <- list(nuevos)
+    txt
+  }
+  s <- reemplazar_lista(s, "Tablas\\s+(?:A?[0-9]+(?:,\\s*A?[0-9]+)*)", "tab")
+  s <- reemplazar_lista(s, "(?:Figs\\.|Figuras)\\s+(?:[0-9]+(?:,\\s*[0-9]+)*)", "fig")
+  m1 <- gregexpr("Tabla\\s+(A?[0-9]+)(?![0-9.])", s, perl = TRUE)
+  h1 <- regmatches(s, m1)[[1]]
+  if (length(h1)) {
+    regmatches(s, m1) <- list(vapply(h1, function(h) paste0("Tabla ", mk_lnk("tab", sub("^Tabla\\s+", "", h))), character(1)))
+  }
+  m2 <- gregexpr("(?:Fig\\.|Figura)\\s+([0-9]+)(?![0-9.])", s, perl = TRUE)
+  h2 <- regmatches(s, m2)[[1]]
+  if (length(h2)) {
+    regmatches(s, m2) <- list(vapply(h2, function(h) {
+      paste0(sub("\\s+[0-9]+$", " ", h), mk_lnk("fig", sub("^(?:Fig\\.|Figura)\\s+", "", h)))
+    }, character(1)))
+  }
+  s
+}
+
+.volver_anexo <- function(id_tab, latex = TRUE) {
+  if (!grepl("^A[0-9]+$", id_tab)) return("")
+  ct <- .nav$citas[[id_tab]]
+  if (is.null(ct) || nrow(ct) == 0L) {
+    if (id_tab == "A16" && !is.null(.nav$citas[["A15"]])) {
+      ct <- .nav$citas[["A15"]][1, , drop = FALSE]
+    } else {
+      ct <- data.frame(sec = "1.3", anc = "tab-1", stringsAsFactors = FALSE)
+    }
+  }
+  ct <- ct[!duplicated(ct$sec), , drop = FALSE]
+  if (latex) {
+    if (nrow(ct) == 1L) {
+      lbl <- if (ct$sec == "Resumen") "Resumen" else paste0("\\S ", ct$sec)
+      return(sprintf(" \\hfill {\\normalfont\\footnotesize [\\protect\\hyperlink{%s}{$\\hookleftarrow$ Volver a %s}]}", ct$anc, lbl))
+    }
+    items <- vapply(seq_len(nrow(ct)), function(r) {
+      lbl <- if (ct$sec[r] == "Resumen") "Resumen" else paste0("\\S ", ct$sec[r])
+      sprintf("\\protect\\hyperlink{%s}{%s}", ct$anc[r], lbl)
+    }, character(1))
+    return(sprintf(" \\hfill {\\normalfont\\footnotesize [$\\hookleftarrow$ Volver: %s]}", paste(items, collapse = " $\\cdot$ ")))
+  }
+  if (nrow(ct) == 1L) {
+    lbl <- if (ct$sec == "Resumen") "Resumen" else paste0("§", ct$sec)
+    return(sprintf(" <span style='float:right;font-weight:normal;font-size:0.88em;'>[<a href='#%s'>&#8617; Volver a %s</a>]</span>", ct$anc, lbl))
+  }
+  items <- vapply(seq_len(nrow(ct)), function(r) {
+    lbl <- if (ct$sec[r] == "Resumen") "Resumen" else paste0("§", ct$sec[r])
+    sprintf("<a href='#%s'>%s</a>", ct$anc[r], lbl)
+  }, character(1))
+  sprintf(" <span style='float:right;font-weight:normal;font-size:0.88em;'>[&#8617; Volver: %s]</span>", paste(items, collapse = " &middot; "))
+}
+
+.decorar_tabla_nav <- function(out, titulo, latex = TRUE) {
+  atrs <- attributes(out)
+  s <- as.character(out)
+  tt_plano <- gsub("\\\\%", "%", titulo)
+  m <- regmatches(tt_plano, regexec("^Tabla +(A?[0-9]+)\\.", tt_plano))[[1]]
+  if (length(m) != 2L) return(out)
+  id_tab <- m[2]
+  volver <- .volver_anexo(id_tab, latex = latex)
+  if (latex) {
+    lns <- strsplit(s, "\n", fixed = TRUE)[[1]]
+    idx_cap <- which(startsWith(lns, "\\caption{"))[1]
+    if (is.na(idx_cap)) return(out)
+    es_cap_cont <- startsWith(lns, "\\caption[]{")
+    es_resto <- seq_along(lns) != idx_cap & !es_cap_cont
+    lns[es_resto] <- vapply(lns[es_resto], .enlazar_refs_texto, character(1), latex = TRUE)
+    ln_c <- lns[idx_cap]
+    pos_t <- regexpr(titulo, ln_c, fixed = TRUE)[1]
+    if (pos_t > 0L) {
+      lbl_ch <- knitr::opts_current$get("label")
+      pref_lbl <- if (!is.null(lbl_ch) && nzchar(lbl_ch)) paste0("\\label{tab:", lbl_ch, "}") else ""
+      suf_fin  <- substring(ln_c, pos_t + nchar(titulo))
+      lns[idx_cap] <- paste0("\\caption[{", titulo, "}]{", pref_lbl,
+                             "\\hypertarget{tab-", id_tab, "}{}",
+                             .enlazar_refs_texto(titulo, latex = TRUE), volver, suf_fin)
+    }
+    s <- paste(lns, collapse = "\n")
+  } else {
+    cap_orig <- paste0("<caption>", titulo, "</caption>")
+    s <- sub(cap_orig, "@@CAP_MAIN@@", s, fixed = TRUE)
+    s <- .enlazar_refs_texto(s, latex = FALSE)
+    cap_nuevo <- paste0("<caption id='tab-", id_tab, "'>",
+                        .enlazar_refs_texto(titulo, latex = FALSE), volver, "</caption>")
+    s <- sub("@@CAP_MAIN@@", cap_nuevo, s, fixed = TRUE)
+  }
+  attributes(s) <- atrs
+  s
+}
 
 # ==============================================================================
 # EXPORTACION AUTOMATICA DE TABLAS Y FIGURAS  ->  carpeta "Tablas y Figuras"
@@ -287,11 +501,11 @@ knitr::opts_chunk$set(fig.process = .tf_figura)
 
 ```{r etapa1-definiciones, include=FALSE}
 # ---- Definiciones de la Etapa 1: ubicacion de los datos, variables y etiquetas ----
+# La base de entrada se busca primero junto a este .Rmd (asi viaja el repositorio) y,
+# como respaldo, en la carpeta de la Etapa 2 del proyecto original.
 rutas_candidatas <- c(
-  file.path("..", "..", "Etapa_2_EDA", "Base de datos", "Base de datos EBS 2023.dta"),
-  file.path("..", "..", "consultoria 2", "Informe_EDA", "Base de datos EBS 2023.dta"),
-  file.path("..", "..", "consultoria 2", "Modelo_Completo", "Base de datos EBS 2023.dta"),
-  "Base de datos EBS 2023.dta")
+  "Base de datos EBS 2023.dta",
+  file.path("..", "..", "Etapa_2_EDA", "Base de datos", "Base de datos EBS 2023.dta"))
 ruta_base <- rutas_candidatas[file.exists(rutas_candidatas)][1]
 
 usar_cache_base <- TRUE
@@ -664,7 +878,6 @@ saveRDS(list(resumen_variables = resumen_variables, auditoria_codigos = auditori
 # ---- Etapa 2: distribucion, especificaciones anidadas y diagnosticos de supuestos ----
 prop_pob <- svymean(~satisfaccion, diseno_completo, deff = TRUE)
 conteo   <- table(completos$satisfaccion)
-suma_pct <- 100 * sum(as.numeric(conteo)) / sum(as.numeric(conteo))
 min_cat  <- min(as.integer(conteo))
 deff_min <- min(as.numeric(deff(prop_pob)))
 deff_max <- max(as.numeric(deff(prop_pob)))
@@ -698,6 +911,7 @@ ll_vals     <- sapply(ajustes, function(m) as.numeric(logLik(m)))
 r2_mcf      <- 1 - ll_vals / ll_nulo
 aic_valores <- sapply(ajustes, AIC)
 bic_valores <- sapply(ajustes, BIC)
+etiq_esp    <- function(nm) sub("[.].*$", "", nm)
 mejor_aic   <- names(especificaciones)[which.min(aic_valores)]
 delta_m4    <- aic_valores[4] - min(aic_valores)
 n_param_reg <- nlevels(depurada$region) - 1L
@@ -749,6 +963,12 @@ celdas <- do.call(rbind, lapply(predictores, function(v) {
              `Categorías con separación completa` = filas_una_celda,
              check.names = FALSE)
 }))
+# Celdas vacias por predictor (indexado por el codigo de la variable, no por su
+# etiqueta): sirve de criterio general para detectar contrastes no identificados.
+celdas_vacias_var <- setNames(
+  sapply(predictores, function(v) sum(table(completos[[v]], completos$satisfaccion) == 0)),
+  predictores)
+
 total_separacion <- sum(celdas$`Categorías con separación completa`)
 total_vacias     <- sum(celdas$`Celdas vacías`)
 total_menor5     <- sum(celdas$`Celdas con menos de 5 casos`)
@@ -840,7 +1060,12 @@ wald_po_diseno <- do.call(rbind, lapply(predictores, function(v) {
              stringsAsFactors = FALSE)
 }))
 rownames(wald_po_diseno) <- wald_po_diseno$variable
-wald_po_diseno$artefacto_celda <- wald_po_diseno$variable == "ind_hacina_casen"
+# Un predictor con alguna celda vacia en su cruce con la respuesta no identifica
+# efectos especificos por corte: en ese caso el contraste de paralelismo mide la
+# separacion de esa celda y no un incumplimiento del supuesto, de modo que la variable
+# se mantiene proporcional. El criterio se evalua sobre los datos y aplica a cualquier
+# predictor que presente recuento nulo, no a una variable fijada por su nombre.
+wald_po_diseno$artefacto_celda <- celdas_vacias_var[wald_po_diseno$variable] > 0
 
 t_wpo <- wald_po_diseno[order(wald_po_diseno$p_val), ]
 t_wpo_print <- data.frame(
@@ -1117,7 +1342,19 @@ t26_ord <- t26_raw[ord_emp, ]
 rownames(t26_ord) <- NULL
 t26 <- t26_raw
 
-n_emp_2dig   <- sum(abs(alta_emp) >= 10)
+# Base empirica de las categorias de hacinamiento: la categoria critica concentra la
+# unica celda vacia del cruce con la respuesta, de modo que su EMP se declara junto al
+# numero de casos completos que lo sustentan.
+var_celda_vacia <- names(celdas_vacias_var)[celdas_vacias_var > 0]
+n_hac_crit      <- sum(completos$ind_hacina_casen == "Critico")
+n_hac_alto      <- sum(completos$ind_hacina_casen == "Alto")
+n_hac_medio     <- sum(completos$ind_hacina_casen == "Medio")
+emp_hac_medio   <- abs(alta_emp[clave_emp == "ind_hacina_casenMedio"])
+amplitud_hac    <- emp_ic_sup[clave_emp == "ind_hacina_casenCritico"] -
+                   emp_ic_inf[clave_emp == "ind_hacina_casenCritico"]
+amplitud_got    <- emp_ic_sup[clave_emp == "vv1_aSi"] - emp_ic_inf[clave_emp == "vv1_aSi"]
+stopifnot(n_hac_crit > 0, n_hac_alto > 0, n_hac_medio > 0, length(var_celda_vacia) >= 1)
+
 emp_hac_crit <- abs(alta_emp[clave_emp == "ind_hacina_casenCritico"])
 emp_arr      <- abs(alta_emp[clave_emp == "ten_viv_casenArrendada"])
 emp_goteras  <- abs(alta_emp[clave_emp == "vv1_aSi"])
@@ -1130,6 +1367,20 @@ emp_calor    <- abs(alta_emp[clave_emp == "vv3Si"])
 
 # Liberar matrices temporales grandes para que el cache sea liviano y rapido.
 rm(eta_obs_list, X_comp_mat, g_ref, eta_ref_list, g_alt, p_ref_cats, p_alt_cats, p_alta_ref, p_alta_alt)
+```
+
+```{r etapa3-formato-ic, include=FALSE}
+# Aplica el criterio uniforme de frontera (num_ic) a los intervalos derivados de Etapa 3
+# sin invalidar el cache de estimacion y simulacion.
+celda <- paste0(num(or_l, 2), " ", fmt_ic_par(inf_l, sup_l, nulo = 1))
+ic_de <- function(et) {
+  idx_et <- match(et, etiquetas)
+  fmt_ic_par(or_inf[idx_et], or_sup[idx_et], nulo = 1)
+}
+t26_raw[["IC 95 % (Y ≥ 4)"]] <- fmt_ic_par(emp_ic_inf, emp_ic_sup, nulo = 0)
+t26_ord <- t26_raw[ord_emp, ]
+rownames(t26_ord) <- NULL
+t26 <- t26_raw
 ```
 
 ```{r etapa3b-particion-y-ajuste, cache = usar_cache, cache.lazy = FALSE, cache.extra = list(deparse1(formula_base), n_completos, liberadas)}
@@ -1574,7 +1825,13 @@ graficar_mapa_chile <- function(valores, paleta, titulo, titulo_leyenda, etiquet
          cex = 0.90, y.intersp = 1.22)
 }
 
-# Indices regionales de deficiencias habitacionales (13 carencias de vivienda)
+# ---- Indices regionales ponderados de carga habitacional ----
+# El indice principal se construye unicamente sobre las deficiencias constructivas
+# de la vivienda (las mismas 7 categorias de la matriz de priorizacion gerencial),
+# porque son las carencias modificables mediante diseno y especificacion tecnica.
+# Las 6 categorias restantes del bloque vivienda (hacinamiento y tenencia) no son
+# atributos del producto construido: se reportan aparte, en un indice ampliado y en
+# su contribucion porcentual, para separar estandar constructivo de composicion.
 formula_viv_map <- as.formula(paste("~", paste(bloque_vivienda, collapse = " + ")))
 X_viv_map <- model.matrix(formula_viv_map, data = completos)[, -1, drop = FALSE]
 regs_map  <- mapa_cont_sf$region
@@ -1585,26 +1842,52 @@ prev_viv_reg <- sapply(regs_map, function(r) {
   colSums(X_viv_map[idx_r, , drop = FALSE] * w_r) / sum(w_r)
 })
 
-pesos_ppo_13 <- abs(alta_emp)
-names(pesos_ppo_13) <- clave_emp
-pesos_ppo_13 <- pesos_ppo_13[colnames(X_viv_map)]
-stopifnot(!anyNA(pesos_ppo_13))
+def_constructivas <- c("vv1_aSi", "vv2Si", "vv1_cSi", "hh_d_estado_casenCarente",
+                       "vv1_dSi", "vv1_bSi", "vv3Si")
+def_vars_orig     <- c("vv1_a", "vv2", "vv1_c", "hh_d_estado_casen", "vv1_d", "vv1_b", "vv3")
+no_constructivas  <- setdiff(colnames(X_viv_map), def_constructivas)
+stopifnot(all(def_constructivas %in% colnames(X_viv_map)))
 
-idx_ppo_map        <- as.numeric(crossprod(prev_viv_reg, pesos_ppo_13))
+pesos_viv_ppo <- abs(alta_emp)
+names(pesos_viv_ppo) <- clave_emp
+pesos_viv_ppo <- pesos_viv_ppo[colnames(X_viv_map)]
+stopifnot(!anyNA(pesos_viv_ppo))
+
+pesos_viv_gain <- setNames(numeric(ncol(X_viv_map)), colnames(X_viv_map))
+imp_viv_ind    <- imp_raw[imp_raw$Feature %in% colnames(X_viv_map), , drop = FALSE]
+pesos_viv_gain[imp_viv_ind$Feature] <- imp_viv_ind$Gain
+
+# Indice principal: solo las 7 deficiencias constructivas
+pesos_ppo_def    <- pesos_viv_ppo[def_constructivas]
+pesos_xgb_def    <- 100 * pesos_viv_gain[def_constructivas] / sum(pesos_viv_gain[def_constructivas])
+gain_goteras_def <- as.numeric(pesos_xgb_def["vv1_aSi"])
+
+idx_ppo_map        <- as.numeric(crossprod(prev_viv_reg[def_constructivas, , drop = FALSE], pesos_ppo_def))
 names(idx_ppo_map) <- regs_map
 pos_ppo_map        <- match(seq_along(idx_ppo_map), order(idx_ppo_map, decreasing = TRUE))
 
-pesos_xgb_13 <- setNames(numeric(ncol(X_viv_map)), colnames(X_viv_map))
-imp_viv_ind  <- imp_raw[imp_raw$Feature %in% colnames(X_viv_map), , drop = FALSE]
-pesos_xgb_13[imp_viv_ind$Feature] <- imp_viv_ind$Gain
-pesos_xgb_13 <- 100 * pesos_xgb_13 / sum(pesos_xgb_13)
-
-idx_xgb_map        <- as.numeric(crossprod(prev_viv_reg, pesos_xgb_13))
+idx_xgb_map        <- as.numeric(crossprod(prev_viv_reg[def_constructivas, , drop = FALSE], pesos_xgb_def))
 names(idx_xgb_map) <- regs_map
 pos_xgb_map        <- match(seq_along(idx_xgb_map), order(idx_xgb_map, decreasing = TRUE))
 
+# Indice ampliado: deficiencias constructivas + hacinamiento + tenencia
+idx_ppo_amp        <- as.numeric(crossprod(prev_viv_reg, pesos_viv_ppo))
+names(idx_ppo_amp) <- regs_map
+pos_ppo_amp        <- match(seq_along(idx_ppo_amp), order(idx_ppo_amp, decreasing = TRUE))
+
+aporte_noconstr        <- as.numeric(crossprod(prev_viv_reg[no_constructivas, , drop = FALSE],
+                                               pesos_viv_ppo[no_constructivas]))
+names(aporte_noconstr) <- regs_map
+pct_noconstr           <- 100 * aporte_noconstr / idx_ppo_amp
+pos_noconstr           <- match(seq_along(aporte_noconstr),
+                                order(aporte_noconstr, decreasing = TRUE))
+
+pos_maule_def   <- pos_ppo_map[regs_map == "Maule"]
+tramo_maule_def <- ifelse(pos_maule_def <= 8, "la mitad superior", "la mitad inferior")
+
 r_ppo_sat   <- cor(idx_ppo_map, mapa_cont_sf$cruda_alta)
 rho_ppo_xgb <- cor(idx_ppo_map, idx_xgb_map, method = "spearman")
+rho_def_amp <- cor(idx_ppo_map, idx_ppo_amp, method = "spearman")
 ord_ppo_top <- order(idx_ppo_map, decreasing = TRUE)
 ord_xgb_top <- order(idx_xgb_map, decreasing = TRUE)
 nom_es_map  <- setNames(mapa_cont_sf$nom_es, regs_map)
@@ -1729,9 +2012,7 @@ or_reg_txt <- function(r) {
 }
 
 # ---- Matriz de priorizacion gerencial (EMP nacional x Prevalencia ponderada en Maule) ----
-def_constructivas <- c("vv1_aSi", "vv2Si", "vv1_cSi", "hh_d_estado_casenCarente",
-                       "vv1_dSi", "vv1_bSi", "vv3Si")
-def_vars_orig     <- c("vv1_a", "vv2", "vv1_c", "hh_d_estado_casen", "vv1_d", "vv1_b", "vv3")
+# def_constructivas y def_vars_orig se definen junto al indice regional (misma lista).
 def_foco_tecnico  <- c(
   "Impermeabilización, cubiertas y control de humedad",
   "Aislación térmica de envolvente y hermeticidad",
@@ -1772,6 +2053,165 @@ tabla_priorizacion_df <- data.frame(
   check.names = FALSE, stringsAsFactors = FALSE
 )
 rm(X_r, eta3_r, eta4_r, d_alta, d_tot, copia, pr)
+```
+
+```{r etapa4-postproceso, include=FALSE}
+# Aplica el criterio uniforme de frontera (num_ic / num_sig_ic) sin invalidar el cache.
+fmt_dif_ic <- function(v, suf = "") {
+  paste0(num_sig_ic(v["mu"], 0), suf, " [", num_sig_ic(v["inf"], 0), "; ", num_sig_ic(v["sup"], 0), "]")
+}
+or_reg_txt <- function(r) {
+  if (r == "Metropolitana") return("1,00 (referencia)")
+  idx <- match(paste0("region", r), etiquetas)
+  paste0(num(or_f[idx], 2), " ", fmt_ic_par(or_inf[idx], or_sup[idx], nulo = 1),
+         " (p ", formato_p_txt(p_f[idx]), ")")
+}
+tabla_priorizacion_df[["EMP nacional Y ≥ 4 (pp) [IC 95 %]"]] <- paste0(
+  num(emp_def_val, 2), " ", fmt_ic_par(emp_def_inf, emp_def_sup, nulo = 0)
+)
+
+# Sensibilidad de la matriz de priorizacion frente a umbrales alternativos (#10)
+clasificar_prio_corto <- function(corte_emp, estricto_prev = FALSE) {
+  alta_prev <- if (estricto_prev) prev_maule_def > med_prev_maule else prev_maule_def >= med_prev_maule
+  ifelse(
+    !emp_def_sig, "Seguimiento (n.s.)",
+    ifelse(abs(emp_def_val) >= corte_emp & alta_prev, "Prioridad 1A",
+           ifelse(abs(emp_def_val) >= corte_emp & !alta_prev, "Prioridad 1B", "Prioridad 2"))
+  )
+}
+clasif_base_corto <- clasificar_prio_corto(umbral_emp_alto, estricto_prev = FALSE)
+clasif_corte4     <- clasificar_prio_corto(4.00, estricto_prev = FALSE)
+clasif_corte6     <- clasificar_prio_corto(6.00, estricto_prev = FALSE)
+clasif_prev_estr  <- clasificar_prio_corto(umbral_emp_alto, estricto_prev = TRUE)
+n_cambios_c4      <- sum(clasif_corte4 != clasif_base_corto)
+n_cambios_c6      <- sum(clasif_corte6 != clasif_base_corto)
+var_cambia_c4     <- nombre(def_vars_orig[clasif_corte4 != clasif_base_corto])
+var_mediana_maule <- nombre(def_vars_orig[which.min(abs(prev_maule_def - med_prev_maule))])
+ic_vent_txt       <- fmt_ic_par(emp_def_inf[def_vars_orig == "vv1_c"], emp_def_sup[def_vars_orig == "vv1_c"], 0)
+ic_cons_txt       <- fmt_ic_par(emp_def_inf[def_vars_orig == "hh_d_estado_casen"], emp_def_sup[def_vars_orig == "hh_d_estado_casen"], 0)
+
+# Clasificacion en terciles (Carga baja / media / alta) para los indices regionales (#12),
+# evitando sobreinterpretar diferencias de centesimas como un ranking estricto 1-16.
+tercil_carga <- function(x, etiq = c("Baja", "Media", "Alta")) {
+  q <- quantile(x, probs = c(0, 1/3, 2/3, 1))
+  res <- as.character(cut(x, breaks = q, include.lowest = TRUE, labels = etiq))
+  names(res) <- names(x)
+  res
+}
+terc_ppo_map  <- tercil_carga(idx_ppo_map)
+terc_xgb_map  <- tercil_carga(idx_xgb_map)
+terc_ppo_amp  <- tercil_carga(idx_ppo_amp)
+terc_noconstr <- tercil_carga(aporte_noconstr)
+
+tramo_maule_def     <- paste0("tercio de carga ", tolower(terc_ppo_map["Maule"]))
+tramo_maule_xgb     <- paste0("tercio de carga ", tolower(terc_xgb_map["Maule"]))
+tramo_maule_amp     <- paste0("tercio de carga ", tolower(terc_ppo_amp["Maule"]))
+tramo_maule_noc     <- paste0("tercio de carga ", tolower(terc_noconstr["Maule"]))
+n_coinc_terc_ppoxgb <- sum(terc_ppo_map == terc_xgb_map)
+n_alta_ppo          <- sum(terc_ppo_map == "Alta")
+n_alta_coinc_ppoxgb <- sum(terc_ppo_map == "Alta" & terc_xgb_map == "Alta")
+pal_def_terc        <- c("#fee8c8", "#fc8d59", "#99000d")
+
+# Descomposicion sustantiva de las escalas (pp y %) y metricas espaciales de los mapas
+ap_maule_got_ppo    <- as.numeric(prev_viv_reg["vv1_aSi", "Maule"] * pesos_ppo_def["vv1_aSi"])
+ap_maule_fri_ppo    <- as.numeric(prev_viv_reg["vv2Si",   "Maule"] * pesos_ppo_def["vv2Si"])
+ap_maule_2p_ppo     <- ap_maule_got_ppo + ap_maule_fri_ppo
+pct_maule_2p_ppo    <- 100 * ap_maule_2p_ppo / as.numeric(idx_ppo_map["Maule"])
+gain_frio_def       <- as.numeric(pesos_xgb_def["vv2Si"])
+
+cortes_terc_ppo     <- quantile(idx_ppo_map, probs = c(0, 1/3, 2/3, 1))
+cortes_terc_xgb     <- quantile(idx_xgb_map, probs = c(0, 1/3, 2/3, 1))
+dist_maule_alta_ppo <- round(as.numeric(cortes_terc_ppo[3]), 2) - round(as.numeric(idx_ppo_map["Maule"]), 2)
+dist_maule_alta_xgb <- round(as.numeric(cortes_terc_xgb[3]), 2) - round(as.numeric(idx_xgb_map["Maule"]), 2)
+
+regs_norte_q1       <- c("Arica y Parinacota", "Tarapaca", "Antofagasta", "Atacama")
+regs_csur_q2        <- c("Nuble", "Biobio", "La Araucania", "Los Rios")
+min_norte_sat       <- min(mapa_cont_sf$cruda_alta[mapa_cont_sf$region %in% regs_norte_q1])
+max_norte_sat       <- max(mapa_cont_sf$cruda_alta[mapa_cont_sf$region %in% regs_norte_q1])
+min_csur_sat        <- min(mapa_cont_sf$cruda_alta[mapa_cont_sf$region %in% regs_csur_q2])
+max_csur_sat        <- max(mapa_cont_sf$cruda_alta[mapa_cont_sf$region %in% regs_csur_q2])
+salto_maule_nuble   <- m_reg$cruda_alta - mapa_cont_sf$cruda_alta[mapa_cont_sf$region == "Nuble"]
+
+min_alta_ppo        <- min(idx_ppo_map[terc_ppo_map == "Alta"])
+max_alta_ppo        <- max(idx_ppo_map[terc_ppo_map == "Alta"])
+min_norte_ppo       <- min(idx_ppo_map[regs_norte_q1])
+max_norte_ppo       <- max(idx_ppo_map[regs_norte_q1])
+
+min_alta_xgb        <- min(idx_xgb_map[terc_xgb_map == "Alta"])
+max_alta_xgb        <- max(idx_xgb_map[terc_xgb_map == "Alta"])
+regs_cambio_terc    <- names(terc_ppo_map)[terc_ppo_map != terc_xgb_map]
+n_cambio_terc       <- length(regs_cambio_terc)
+
+regs_amp_norte_rm   <- c("Antofagasta", "Arica y Parinacota", "Tarapaca", "Metropolitana")
+min_pct_noc_nrm     <- min(pct_noconstr[regs_amp_norte_rm])
+max_pct_noc_nrm     <- max(pct_noconstr[regs_amp_norte_rm])
+
+# Grupo superior de satisfaccion ajustada (todas las regiones sobre el promedio nacional ajustado)
+reg_ord_adj       <- tabla_reg[order(tabla_reg$adj_alta, decreasing = TRUE), ]
+reg_sup_adj       <- reg_ord_adj[reg_ord_adj$adj_alta > adj_nac_alta, ]
+items_sup_adj     <- paste0(tildar(reg_sup_adj$region), " con ", num(reg_sup_adj$adj_alta, 2), " %")
+conj_sup_adj      <- if (grepl("^(I|Hi|Í)", tail(items_sup_adj, 1L))) " e " else " y "
+txt_grupo_sup_adj <- paste0(paste(head(items_sup_adj, -1L), collapse = ", "), conj_sup_adj, tail(items_sup_adj, 1L))
+
+cuart_sat_map <- setNames(as.integer(cut(mapa_cont_sf$cruda_alta,
+                                         breaks = quantile(mapa_cont_sf$cruda_alta, probs = seq(0, 1, 0.25)),
+                                         include.lowest = TRUE, labels = FALSE)),
+                          mapa_cont_sf$region)
+
+stopifnot(
+  dist_maule_alta_ppo > 0, dist_maule_alta_xgb > 0,
+  setequal(regs_cambio_terc, c("Atacama", "Aysen")),
+  setequal(names(cuart_sat_map)[cuart_sat_map == 1L], regs_norte_q1),
+  setequal(names(cuart_sat_map)[cuart_sat_map == 2L], regs_csur_q2),
+  nrow(reg_sup_adj) >= 2L
+)
+
+graficar_mapa_terciles <- function(valores, paleta, titulo, titulo_leyenda, etiquetas_txt, sufijo_ley,
+                                   subetiquetas_txt = etiq_n_map) {
+  cortes <- quantile(valores, probs = c(0, 1/3, 2/3, 1))
+  grp    <- cut(valores, breaks = cortes, include.lowest = TRUE, labels = FALSE)
+  par(mar = c(1.4, 0.4, 2.8, 0.4))
+  plot(sf::st_geometry(mapa_cont_sf), col = paleta[grp], border = "grey30", lwd = 0.8,
+       xlim = c(-89.5, -52.5), ylim = c(-56.5, -17.0), main = titulo, cex.main = 1.15)
+  plot(sf::st_geometry(mapa_cont_sf[es_foco_map, ]), add = TRUE, col = NA, border = "#800026", lwd = 1.8)
+  x0 <- centros_reg[mapa_cont_sf$region, 1]; y0 <- centros_reg[mapa_cont_sf$region, 2]
+  x_codo <- ifelse(es_izq_map, x_et_map + 0.8, x_et_map - 0.8)
+  for (ii in seq_len(nrow(mapa_cont_sf))) {
+    col_l <- if (es_foco_map[ii]) "#800026" else "grey45"
+    lwd_l <- if (es_foco_map[ii]) 1.5 else 0.9
+    lines(c(x0[ii], x_codo[ii], x_et_map[ii]), c(y0[ii], y_et_map[ii], y_et_map[ii]), col = col_l, lwd = lwd_l)
+    points(x0[ii], y0[ii], pch = 21, bg = if (es_foco_map[ii]) "#800026" else "white",
+           col = if (es_foco_map[ii]) "white" else "grey20", cex = if (es_foco_map[ii]) 1.1 else 0.85)
+    adj_x <- if (es_izq_map[ii]) 1 else 0
+    x_txt <- if (es_izq_map[ii]) x_et_map[ii] - 0.35 else x_et_map[ii] + 0.35
+    y_l1  <- y_et_map[ii] + 0.34; y_l2 <- y_et_map[ii] - 0.48
+    if (es_foco_map[ii]) {
+      w_txt  <- max(strwidth(etiquetas_txt[ii], cex = 1.0, font = 2),
+                    strwidth(subetiquetas_txt[ii], cex = 0.84, font = 1))
+      h_main <- strheight(etiquetas_txt[ii], cex = 1.0, font = 2)
+      h_sub  <- strheight(subetiquetas_txt[ii], cex = 0.84, font = 1)
+      pad_x <- 0.45; pad_y <- 0.32
+      if (es_izq_map[ii]) {
+        rect(x_txt - w_txt - pad_x, y_l2 - h_sub / 2 - pad_y, x_txt + pad_x, y_l1 + h_main / 2 + pad_y,
+             col = "#fff5f0", border = "#b2182b", lwd = 1.2)
+      } else {
+        rect(x_txt - pad_x, y_l2 - h_sub / 2 - pad_y, x_txt + w_txt + pad_x, y_l1 + h_main / 2 + pad_y,
+             col = "#fff5f0", border = "#b2182b", lwd = 1.2)
+      }
+      text(x_txt, y_l1, labels = etiquetas_txt[ii], adj = c(adj_x, 0.5), cex = 1.0, font = 2, col = "#800026")
+      text(x_txt, y_l2, labels = subetiquetas_txt[ii], adj = c(adj_x, 0.5), cex = 0.84, font = 1, col = "#800026")
+    } else {
+      text(x_txt, y_l1, labels = etiquetas_txt[ii], adj = c(adj_x, 0.5), cex = 0.94, font = 1, col = "grey15")
+      text(x_txt, y_l2, labels = subetiquetas_txt[ii], adj = c(adj_x, 0.5), cex = 0.82, font = 1, col = "grey40")
+    }
+  }
+  nom_terc <- c("Carga baja", "Carga media", "Carga alta")
+  etiq_ley <- sapply(1:3, function(k) paste0(nom_terc[k], ": ", num(cortes[k], 2), " a ", num(cortes[k + 1], 2), sufijo_ley))
+  legend("bottomleft", inset = c(0.02, 0.04), title = titulo_leyenda,
+         legend = c(etiq_ley, "Región del Maule"), fill = c(paleta, "#fff5f0"),
+         border = c(rep("grey30", 3), "#b2182b"), bty = "o", bg = "white", box.col = "grey75",
+         cex = 0.90, y.intersp = 1.22)
+}
 ```
 
 ```{r portada-e-indices, results='asis', echo=FALSE}
@@ -1829,6 +2269,7 @@ if (knitr::is_latex_output()) {
 \\begingroup\\renewcommand{\\numberline}[1]{}\\listoftables\\endgroup
 \\vspace{0.5cm}
 \\begingroup\\renewcommand{\\numberline}[1]{}\\listoffigures\\endgroup
+\\label{fin-indices}
 \\newpage
 \\pagenumbering{arabic}
 \\setcounter{page}{1}
@@ -1838,23 +2279,28 @@ if (knitr::is_latex_output()) {
 
 # Resumen Ejecutivo {.unnumbered}
 
-Contexto y problema de negocio. Constructora e Inmobiliaria Independencia cuenta con más de treinta y cinco años de trayectoria y más de 70.000 viviendas desarrolladas, con fuerte presencia en la Región del Maule y énfasis en proyectos de vivienda con subsidio habitacional, en particular los programas de Integración Social y Territorial (DS19) y Fondo Solidario de Elección de Vivienda (DS49) (Constructora e Inmobiliaria Independencia, 2021, 2025, 2026). En estos programas el precio de venta tiene un tope regulado mientras los costos de construcción presionan el margen por unidad, obligando a gerencia, diseño y posventa a priorizar mejoras técnicas dentro de un presupuesto acotado. Aunque la empresa dispone de registros internos de posventa, carecía de evidencia representativa sobre qué deficiencias habitacionales se asocian con mayor fuerza a la satisfacción de los residentes y sobre cómo se posiciona el Maule frente al resto del país una vez descontada la composición de su parque habitacional.
+Constructora e Inmobiliaria Independencia cuenta con más de treinta y cinco años de trayectoria y más de 70.000 viviendas desarrolladas, con fuerte presencia en la Región del Maule y énfasis en proyectos de vivienda con subsidio habitacional, en particular los programas de Integración Social y Territorial (DS19) y Fondo Solidario de Elección de Vivienda (DS49) (Constructora e Inmobiliaria Independencia, 2021, 2025, 2026). En estos programas el precio de venta tiene un tope regulado mientras los costos de construcción presionan el margen por unidad, obligando a gerencia, diseño y posventa a priorizar mejoras técnicas dentro de un presupuesto acotado. Aunque la empresa dispone de registros internos de posventa, carecía de evidencia representativa sobre qué deficiencias habitacionales se asocian con mayor fuerza a la satisfacción de los residentes y sobre cómo se posiciona el Maule frente al resto del país una vez descontada la composición de su parque habitacional.
 
-Enfoque metodológico. Para responder a la pregunta de gestión («¿En qué mejoras de la vivienda conviene invertir primero para aumentar la satisfacción de los residentes?») con datos públicos oficiales, anónimos y trazables, se analizó la Encuesta de Bienestar Social (EBS) 2023 empalmada con Casen 2022 ($n = `r ent(n_total)`$ entrevistados; $n = `r ent(n_completos)`$ casos completos, equivalentes al `r num(pct_completos, 2)` % de la muestra y a `r ent(sum(completos$fexp))` adultos), respetando su diseño muestral complejo (*complex survey design*) de `r ent(length(unique(completos$estrato_ebs)))` estratos, `r ent(nrow(upm_comp))` unidades primarias de muestreo (*primary sampling units (PSU)*) y `r ent(gl_diseno)` grados de libertad efectivos con varianzas por linealización de Taylor (*Taylor series linearization*). Tras verificar el incumplimiento parcial de líneas paralelas bajo diseño en `r length(viola_diseno)` predictores, se ajustó un modelo logit ordenado de odds parcialmente proporcionales (*partial proportional odds (PPO)*; Williams, 2006) con `r length(liberadas)` variables liberadas y control de admisibilidad probabilística, triangulado fuera de muestra frente a *extreme gradient boosting (XGBoost)* (Chen y Guestrin, 2016) en una partición 80/20 estratificada por conglomerado. Todas las relaciones estimadas corresponden a asociaciones estadísticas transversales entre grupos y no a cambios medidos tras una intervención constructiva.
+Para responder a la pregunta de gestión («¿En qué mejoras de la vivienda conviene invertir primero para aumentar la satisfacción de los residentes?») con datos públicos oficiales, anónimos y trazables, se analizó la Encuesta de Bienestar Social (EBS) 2023 empalmada con Casen 2022 ($n = `r ent(n_total)`$ entrevistados; $n = `r ent(n_completos)`$ casos completos, equivalentes al `r num(pct_completos, 2)` % de la muestra y a `r ent(sum(completos$fexp))` adultos). El análisis respeta íntegramente su diseño muestral complejo (complex survey design) de `r ent(length(unique(completos$estrato_ebs)))` estratos, `r ent(nrow(upm_comp))` unidades primarias de muestreo (primary sampling units, PSU) y `r ent(gl_diseno)` grados de libertad efectivos, estimando varianzas por linealización de Taylor (Taylor series linearization). Tras verificar el incumplimiento parcial de líneas paralelas bajo diseño en `r length(viola_diseno)` predictores, se ajustó un modelo logit ordenado de odds parcialmente proporcionales (partial proportional odds, PPO; Williams, 2006) con `r length(liberadas)` variables liberadas y control de admisibilidad probabilística, triangulado fuera de muestra frente a potenciación extrema del gradiente (extreme gradient boosting, XGBoost; Chen y Guestrin, 2016) en una partición 80/20 agrupada por conglomerado (UPM) y estratificada por estrato de diseño. Todas las relaciones estimadas corresponden a asociaciones estadísticas transversales entre grupos y no a cambios medidos tras una intervención constructiva.
 
 ```{r caja-resumen, results='asis'}
 caja("Principales hallazgos cuantitativos (EBS 2023, diseño muestral complejo)",
 paste0(
 "\\begin{itemize}
 \\item Prioridades constructivas (efectos marginales promedio sobre satisfacción alta $Y \\ge 4$): controlar por vivienda, hogar, entorno y región muestra que las mayores brechas constructivas corresponden a goteras, humedad o deterioro de cimientos (", num(alta_emp[clave_emp == "vv1_aSi"], 2), " pp; IC 95 \\% [", num(emp_ic_inf[clave_emp == "vv1_aSi"], 2), "; ", num(emp_ic_sup[clave_emp == "vv1_aSi"], 2), "]), haber pasado frío dentro de la vivienda (", num(alta_emp[clave_emp == "vv2Si"], 2), " pp; IC 95 \\% [", num(emp_ic_inf[clave_emp == "vv2Si"], 2), "; ", num(emp_ic_sup[clave_emp == "vv2Si"], 2), "]) y escasez o falta de ventilación (", num(alta_emp[clave_emp == "vv1_cSi"], 2), " pp; IC 95 \\% [", num(emp_ic_inf[clave_emp == "vv1_cSi"], 2), "; ", num(emp_ic_sup[clave_emp == "vv1_cSi"], 2), "]). En el extremo opuesto, pasar calor (", num(alta_emp[clave_emp == "vv3Si"], 2), " pp) no se distingue estadísticamente de cero.
-\\item Validación fuera de muestra (PPO vs. XGBoost): en el 20 \\% de prueba independiente sin fuga de conglomerados, ningún indicador muestra ventaja estadísticamente clara para XGBoost (\\textit{log-loss} ", num(eval_ppo$logloss, 2), " en PPO vs. ", num(eval_xgb$logloss, 2), " en XGBoost; \\textit{AUC-ROC} ponderado ", num(eval_ppo$auc_pond, 2), " vs. ", num(eval_xgb$auc_pond, 2), ", diferencia ", num_sig(dif_auc_pond, 2), " [", num_sig(ic_auc_dif[1], 2), "; ", num_sig(ic_auc_dif[2], 2), "]), y ambos métodos coinciden en que goteras/humedad, tenencia y frío encabezan el bloque vivienda.
+\\item Validación fuera de muestra (PPO vs. XGBoost): en el 20 \\% de prueba independiente sin fuga de conglomerados, ningún indicador muestra ventaja estadísticamente clara para XGBoost (log-loss ", num(eval_ppo$logloss, 2), " en PPO vs. ", num(eval_xgb$logloss, 2), " en XGBoost; AUC-ROC ponderado ", num(eval_ppo$auc_pond, 2), " vs. ", num(eval_xgb$auc_pond, 2), ", diferencia ", num_sig(dif_auc_pond, 2), " [", num_sig(ic_auc_dif[1], 2), "; ", num_sig(ic_auc_dif[2], 2), "]), y ambos métodos coinciden en que goteras/humedad, tenencia y frío encabezan el bloque vivienda.
 \\item Diagnóstico de la Región del Maule: ocupa el 2.° lugar nacional en satisfacción alta observada (", num(m_reg$cruda_alta, 2), " \\%, brecha cruda de ", num_sig(dif_m_alta, 2), " pp sobre el resto de Chile, $p ", formato_p_txt(p_m_alta), "$). Sin embargo, al estandarizar por vivienda, hogar y barrio su tasa ajustada es ", num(m_reg$adj_alta, 2), " \\% frente a ", num(adj_resto_alta, 2), " \\% del resto del país (brecha ajustada de ", num_sig(brecha_adj_alta, 2), " pp; IC 95 \\% [", num_sig(brecha_adj_inf, 2), "; ", num_sig(brecha_adj_sup, 2), "], estadísticamente indistinguible de cero), mientras el ", num(comp_maule["filtra"], 2), " \\% de sus adultos reporta goteras o humedad.
-\\item Índices regionales de carga habitacional: el Maule presenta la menor carga ponderada por efectos marginales PPO (", num(idx_ppo_map["Maule"], 2), " pp, puesto ", pos_ppo_map[regs_map == "Maule"], "/16) y el puesto ", pos_xgb_map[regs_map == "Maule"], "/16 bajo ganancia XGBoost (", num(idx_xgb_map["Maule"], 2), " \\%; correlación de rangos $\\rho = ", num(rho_ppo_xgb, 2), "$).
+\\item Índices regionales de deficiencias constructivas: para evitar sobreinterpretar diferencias de centésimas en estimadores sin intervalo propio, las regiones se clasifican por terciles de carga (alta, media y baja). Sobre las ", length(def_constructivas), " deficiencias constructivas el Maule no pertenece al tramo de menor carga, sino al ", tramo_maule_def, " tanto con pesos PPO (", num(idx_ppo_map["Maule"], 2), " pp de merma bruta acumulada por adulto) como bajo ganancia XGBoost (", num(idx_xgb_map["Maule"], 2), " \\% de exposición media ponderada sobre el máximo teórico; coincidencia en ", n_coinc_terc_ppoxgb, "/16 regiones y $\\rho = ", num(rho_ppo_xgb, 2), "$). La región solo desciende hasta el ", tramo_maule_amp, " (", num(idx_ppo_amp["Maule"], 2), " pp, menor valor puntual del país) al sumar hacinamiento y tenencia en el índice ampliado, porque su componente no constructivo se ubica en el ", tramo_maule_noc, " (", num(aporte_noconstr["Maule"], 2), " pp): su ventaja aparente es composicional, no de estándar constructivo.
 \\end{itemize}"
 ), tipo = "ejecutiva")
 ```
 
-Solución aplicada y recomendaciones prioritarias. Como producto reproducible se entrega el presente informe en R Markdown, que integra dos índices regionales comparables de carga habitacional (PPO y XGBoost), cartografía nacional y actualización directa ante futuras olas de la EBS. Para gerencia de Constructora Independencia se recomienda: (1) concentrar la revisión técnica prioritaria (Prioridad 1A) en impermeabilización/control de humedad y aislación térmica contra el frío, dada su combinación de alto impacto nacional y alta prevalencia en el Maule (`r num(prev_maule_def["vv1_aSi"], 2)` % y `r num(prev_maule_def["vv2Si"], 2)` %); (2) resguardar el estándar preventivo de ventilación (Prioridad 1B, −`r num(emp_ventil, 2)` pp); (3) evaluar ruido, conservación y luz natural según relación costo-efectividad (Prioridad 2), manteniendo el calor en seguimiento; y (4) validar este ordenamiento mediante el cruce interno con tasas de reclamos de posventa y costos unitarios de proyectos DS19/DS49 antes de reasignar presupuesto.
+Como producto reproducible se entrega el presente informe en R Markdown, que integra dos índices regionales comparables de deficiencias constructivas (PPO y XGBoost), cartografía nacional y actualización directa ante futuras olas de la EBS. Para gerencia de Constructora Independencia se recomienda:
+
+1. Concentrar la revisión técnica prioritaria (Prioridad 1A) en impermeabilización/control de humedad y aislación térmica contra el frío, dada su combinación de alto impacto nacional y alta prevalencia en el Maule (`r num(prev_maule_def["vv1_aSi"], 2)` % y `r num(prev_maule_def["vv2Si"], 2)` %).
+2. Resguardar el estándar preventivo de ventilación (Prioridad 1B, −`r num(emp_ventil, 2)` pp).
+3. Evaluar ruido, conservación y luz natural según relación costo-efectividad (Prioridad 2), manteniendo el calor en seguimiento.
+4. Validar este ordenamiento mediante el cruce interno con tasas de reclamos de posventa y costos unitarios de proyectos DS19/DS49 antes de reasignar presupuesto.
 
 # Introducción: problema de negocio, requerimientos y alcance
 
@@ -1866,27 +2312,27 @@ En Chile la política habitacional se ha evaluado tradicionalmente mediante indi
 
 ## Traducción de la pregunta de gestión a preguntas estadísticas
 
-El requerimiento central planteado en el *Data Brief* se sintetiza en la siguiente pregunta de gestión:
+El requerimiento central planteado en el Data Brief se sintetiza en la siguiente pregunta de gestión:
 
 > «¿En qué mejoras de la vivienda conviene invertir primero para aumentar la satisfacción de los residentes?»
 
-Tal como está formulada, esa pregunta de negocio no puede responderse de forma directa con una encuesta poblacional por tres razones metodológicas explícitas: (a) determinar dónde *«conviene invertir»* exige incorporar costos unitarios de obra y factibilidad constructiva, variables ausentes en la encuesta y propias de una fase posterior de evaluación económica interna; (b) el verbo *«aumentar»* supone medir un cambio antes y después de intervenir una vivienda, mientras que la EBS 2023 es un estudio transversal que estima diferencias condicionales entre hogares con y sin cada deficiencia; y (c) referirse genéricamente a *«los residentes»* requiere delimitar operacionalmente la población objetivo a los adultos de 18 años o más representados en Chile y en la Región del Maule.
+Tal como está formulada, esa pregunta de negocio no puede responderse de forma directa con una encuesta poblacional por tres razones metodológicas explícitas: (a) determinar dónde «conviene invertir» exige incorporar costos unitarios de obra y factibilidad constructiva, variables ausentes en la encuesta y propias de una fase posterior de evaluación económica interna; (b) el verbo «aumentar» supone medir un cambio antes y después de intervenir una vivienda, mientras que la EBS 2023 es un estudio transversal que estima diferencias condicionales entre hogares con y sin cada deficiencia; y (c) referirse genéricamente a «los residentes» requiere delimitar operacionalmente la población objetivo a los adultos de 18 años o más representados en Chile y en la Región del Maule.
 
 En consecuencia, la pregunta de gestión se traduce formalmente en tres preguntas estadísticas verificables sobre la EBS 2023 empalmada con Casen 2022:
 
 1. Peso asociado de las deficiencias: En la población adulta de Chile (18 años o más), ¿qué deficiencias de habitabilidad se asocian con mayor magnitud (en razones de probabilidades y en puntos porcentuales de satisfacción alta) con la satisfacción con la vivienda, controlando simultáneamente por tenencia, hacinamiento, estado de conservación, perfil socioeconómico y demográfico, entorno barrial y territorio?
-2. Ordenamiento territorial: ¿Cómo se ordenan las `r nlevels(depurada$region)` regiones de Chile según la satisfacción residencial observada, la satisfacción ajustada por composición y los índices regionales ponderados de carga de deficiencias habitacionales?
+2. Ordenamiento territorial: ¿Cómo se ordenan las `r nlevels(depurada$region)` regiones de Chile según la satisfacción residencial observada, la satisfacción ajustada por composición y los índices regionales ponderados de deficiencias constructivas?
 3. Posición neta de la Región del Maule: ¿Difiere la satisfacción residencial del Maule respecto del resto del país antes y después de ajustar por las características de su población, viviendas y barrios, y resultan aplicables al Maule los pesos estimados a nivel nacional?
 
 ## Alineamiento de requerimientos y trazabilidad de observaciones previas
 
-Para asegurar cumplimiento estricto con los acuerdos del *Data Brief* y con las solicitudes de la contraparte (Cristián), la Tabla `r tb("requerimientos")` mapea cada requerimiento y entregable comprometido con la sección, tabla y figura exacta donde se responde en este informe.
+Para asegurar cumplimiento estricto con los acuerdos del Data Brief y con las solicitudes de la contraparte (Cristián), la Tabla `r tb("requerimientos")` mapea cada requerimiento y entregable comprometido con la sección, tabla y figura exacta donde se responde en este informe.
 
 ```{r tabla-requerimientos}
 t_req <- data.frame(
   `Requerimiento / Entregable (Cristián y Data Brief)` = c(
     "Informe ejecutivo comprensible para gerencia (audiencia mixta: Cristián y Vicente) con rigor técnico replicable",
-    "Orden de prioridad de las deficiencias habitacionales con magnitud en pp, IC 95 % y prevalencia en el Maule",
+    "Orden de prioridad de las deficiencias constructivas con magnitud en pp, IC 95 % y prevalencia en el Maule",
     "Ranking de las 16 regiones según índice de deficiencias ponderado y porcentaje de personas satisfechas",
     "Comparación de la Región del Maule frente al resto del país sin ajustar y ajustada por composición",
     "Verificación de supuestos de transferencia al perfil de clientes (T1–T4) y reglas éticas de uso comercial",
@@ -1916,7 +2362,7 @@ tabla(t_req, paste0("Tabla ", tb("requerimientos"), ". Alineamiento de los reque
       anchos = list("1" = "5.0cm", "2" = "7.2cm", "3" = "3.6cm"), tamano = 7.8)
 ```
 
-Asimismo, la Tabla `r tb("trazabilidad")` consolida todas las observaciones recibidas en la revisión docente del informe exploratorio (03-11-2026) y las evoluciones metodológicas respecto del *Data Brief* inicial, indicando la acción implementada o justificación técnica adoptada y su ubicación exacta.
+Asimismo, la Tabla `r tb("trazabilidad")` consolida todas las observaciones recibidas en la revisión docente del informe exploratorio (03-11-2026) y las evoluciones metodológicas respecto del Data Brief inicial, indicando la acción implementada o justificación técnica adoptada y su ubicación exacta.
 
 ```{r tabla-trazabilidad}
 t_traz <- data.frame(
@@ -1950,7 +2396,7 @@ t_traz <- data.frame(
     "Se argumentan tres criterios (interpretabilidad en OR, compatibilidad con PPO y equivalencia práctica de ajuste) citando a McCullagh (1980), Agresti (2013) y Manríquez García (2023)",
     "Cada tabla y figura es introducida antes de aparecer, interpretada por brechas y significado para el negocio, y la Matriz de Priorización explicita sus umbrales estadísticos",
     "Se encuadra el anonimato en la subsección de Ética de Datos (cumplimiento legal y validez externa) y se incluyen subsecciones dedicadas a Limitaciones y Propuestas de Mejoras Futuras",
-    "El 100 % de las cifras surge de código R inline vinculado a tablas principales (1–18) y tablas de apoyo del Anexo (A1–A26)",
+    paste0("El 100 % de las cifras surge de código R inline vinculado a las ", length(orden_tablas), " tablas principales (1–", length(orden_tablas), ") y las ", length(orden_anexo), " tablas de apoyo del Anexo (A1–A", length(orden_anexo), ")"),
     "Al rechazarse odds proporcionales bajo diseño en 13 variables, el análisis de dominancia clásico sobre pseudo-R² ordinario pierde validez bajo muestreo complejo; los EMP del PPO entregan impacto directo en pp con IC de diseño y XGBoost triangula importancia relativa (Gain %)"
   ),
   `Sección / Tabla` = c(
@@ -1974,7 +2420,12 @@ tabla(t_traz, paste0("Tabla ", tb("trazabilidad"), ". Trazabilidad de observacio
 
 ## Alcance estructural y flujo metodológico (CRISP-DM)
 
-Cuatro condiciones estructurales delimitan el alcance del estudio desde su diseño: (1) la base EBS 2023 comprende `r ent(n_total)` entrevistados (representativos de `r ent(sum(depurada$fexp))` adultos), de los cuales `r ent(n_completos)` (`r num(pct_completos, 2)` %) son casos completos con `r ent(gl_diseno)` grados de libertad de diseño (representativos a escala nacional, regional y urbano/rural, sin desagregación comunal o de barrio); (2) la EBS 2023 constituye una submuestra bifásica aplicada sobre hogares previamente encuestados en Casen 2022, integrando percepciones de 2023 (satisfacción, deficiencias físicas, ambiente comunal y seguridad nocturna) con atributos estructurales heredados de 2022 (tenencia, hacinamiento, estado de conservación, quintil de ingreso y entorno inseguro); (3) se asume estabilidad de las variables heredadas de Casen 2022 en el lapso intermedio de 7 a 13 meses (controlada en educación mediante actualización directa en `r ent(casos_corregidos_l5)` casos); y (4) se utiliza exclusivamente la ola 2023 porque cuenta con empalme oficial completo y diseño muestral único, evitando mezclar marcos muestrales o la coyuntura pandémica de 2021, y porque la edición 2025 aún no dispone de empalme comparable con Casen (Gutiérrez Rojas, 2016; Lohr, 2000; Ministerio de Desarrollo Social y Familia, 2024).
+Cuatro condiciones estructurales delimitan el alcance del estudio desde su diseño:
+
+1. La base EBS 2023 comprende `r ent(n_total)` entrevistados (representativos de `r ent(sum(depurada$fexp))` adultos), de los cuales `r ent(n_completos)` (`r num(pct_completos, 2)` %) son casos completos con `r ent(gl_diseno)` grados de libertad de diseño (representativos a escala nacional, regional y urbano/rural, sin desagregación comunal o de barrio).
+2. La EBS 2023 constituye una submuestra bifásica aplicada sobre hogares previamente encuestados en Casen 2022, integrando percepciones de 2023 (satisfacción, deficiencias físicas, ambiente comunal y seguridad nocturna) con atributos estructurales heredados de 2022 (tenencia, hacinamiento, estado de conservación, quintil de ingreso y entorno inseguro).
+3. Se asume estabilidad de las variables heredadas de Casen 2022 en el lapso intermedio de 7 a 13 meses (controlada en educación mediante actualización directa en `r ent(casos_corregidos_l5)` casos).
+4. Se utiliza exclusivamente la ola 2023 porque cuenta con empalme oficial completo y diseño muestral único, evitando mezclar marcos muestrales o la coyuntura pandémica de 2021, y porque la edición 2025 aún no dispone de empalme comparable con Casen (Gutiérrez Rojas, 2016; Lohr, 2000; Ministerio de Desarrollo Social y Familia, 2024).
 
 El trabajo sigue el ciclo CRISP-DM en cuatro etapas acumulativas y un cierre aplicado: Etapa 1 (preparación, diseño muestral complejo, calidad de datos, no respuesta y ética), Etapa 2 (modelo logit ordenado base y verificación formal de supuestos), Etapa 3 y 3B (modelo PPO final, efectos marginales con IC 95 % de diseño y validación fuera de muestra frente a XGBoost), Etapa 4 (estandarización regional, índices ponderados y diagnóstico del Maule) y Sección 7 (solución aplicada, matriz de priorización gerencial, limitaciones, mejoras futuras, ética social y conclusiones).
 
@@ -1982,7 +2433,7 @@ El trabajo sigue el ciclo CRISP-DM en cuatro etapas acumulativas y un cierre apl
 
 ## Diseño muestral complejo y unidad de análisis
 
-La Encuesta de Bienestar Social 2023 no proviene de un muestreo aleatorio simple: corresponde a un diseño muestral probabilístico bifásico, estratificado y por conglomerados (*complex survey design*). Ignorar esta estructura subestima sistemáticamente los errores estándar y conduce a conclusiones artificialmente seguras (Gutiérrez Rojas, 2016; Lohr, 2000; Lumley, 2004). La unidad de análisis es la persona adulta de 18 años o más entrevistada (una por hogar). En la muestra, las viviendas se agrupan en conglomerados geográficos denominados unidades primarias de muestreo (*primary sampling units (PSU)*, variable `varunit`), seleccionados dentro de estratos de selección (`estrato_ebs`). Cada entrevistado posee un factor de expansión (`fexp`) que indica a cuántas personas de la población objetivo representa, de modo que toda proporción estimada corresponde a la fracción ponderada $\hat{p} = \sum_{i \in S} w_i \mathbf{1}(A_i) / \sum_{i \in S} w_i$ (numerador: población representada que cumple la condición $A$; denominador: población total representada con dato válido en el dominio analizado) (Instituto Nacional de Estadísticas, 2020). La varianza muestral se estima mediante linealización de Taylor (*Taylor series linearization*), que corrige simultáneamente por estratificación, conglomeración y ponderación. Como detalla la Tabla `r tb("diseno")`, restringir al subconjunto de casos completos conserva la totalidad de los estratos y el `r num(100 * nrow(upm_comp) / nrow(upm_total), 2)` % de las UPM (ver también el detalle de UPM por estrato en la Tabla `r tb("upm")` del Anexo).
+La Encuesta de Bienestar Social 2023 no proviene de un muestreo aleatorio simple: corresponde a un diseño muestral probabilístico bifásico, estratificado y por conglomerados (complex survey design). Ignorar esta estructura subestima sistemáticamente los errores estándar y conduce a conclusiones artificialmente seguras (Gutiérrez Rojas, 2016; Lohr, 2000; Lumley, 2004). La unidad de análisis es la persona adulta de 18 años o más entrevistada (una por hogar). En la muestra, las viviendas se agrupan en conglomerados geográficos denominados unidades primarias de muestreo (primary sampling units, PSU; variable `varunit`), seleccionados dentro de estratos de selección (`estrato_ebs`). Cada entrevistado posee un factor de expansión (`fexp`) que indica a cuántas personas de la población objetivo representa, de modo que toda proporción estimada corresponde a la fracción ponderada $\hat{p} = \sum_{i \in S} w_i \mathbf{1}(A_i) / \sum_{i \in S} w_i$ (numerador: población representada que cumple la condición $A$; denominador: población total representada con dato válido en el dominio analizado) (Instituto Nacional de Estadísticas, 2020). La varianza muestral se estima mediante linealización de Taylor (Taylor series linearization), que corrige simultáneamente por estratificación, conglomeración y ponderación. Como detalla la Tabla `r tb("diseno")`, restringir al subconjunto de casos completos conserva la totalidad de los estratos y el `r num(100 * nrow(upm_comp) / nrow(upm_total), 2)` % de las UPM (ver también el detalle de UPM por estrato en la Tabla `r tb("upm")` del Anexo).
 
 ```{r tabla-diseno}
 t1 <- data.frame(
@@ -2002,7 +2453,7 @@ tabla(t1, paste0("Tabla ", tb("diseno"), ". Componentes del diseño muestral com
 
 ## Variables del estudio, bloques temáticos y auditoría de calidad
 
-La variable respuesta es la satisfacción declarada con la vivienda (`a9`), medida en una escala ordinal de cinco niveles (de *Totalmente insatisfecho* a *Totalmente satisfecho*). Los `r length(predictores)` predictores se organizan en cuatro bloques conceptuales respaldados por la literatura de satisfacción residencial (Diaz-Serrano, 2009; MacIsaac, 2024; Manríquez García, 2023; Martínez Ibarra e Ibarra Salazar, 2017), reteniendo todos los controles teóricos sin depuración automática por significancia para evitar sesgos de selección posterior. Para facilitar la lectura gerencial, la Tabla `r tb("bloques")` resume los cuatro bloques temáticos y su rol analítico, mientras que el diccionario completo de los `r length(predictores)` predictores con sus niveles y categorías de referencia se documenta en la Tabla `r tb("variables")` del Anexo.
+La variable respuesta es la satisfacción declarada con la vivienda (`a9`), medida en una escala ordinal de cinco niveles (de «Totalmente insatisfecho» a «Totalmente satisfecho»). Los `r length(predictores)` predictores se organizan en cuatro bloques conceptuales respaldados por la literatura de satisfacción residencial (Diaz-Serrano, 2009; MacIsaac, 2024; Manríquez García, 2023; Martínez Ibarra e Ibarra Salazar, 2017), reteniendo todos los controles teóricos sin depuración automática por significancia para evitar sesgos de selección posterior. Para facilitar la lectura gerencial, la Tabla `r tb("bloques")` resume los cuatro bloques temáticos y su rol analítico, mientras que el diccionario completo de los `r length(predictores)` predictores con sus niveles y categorías de referencia se documenta en la Tabla `r tb("variables")` del Anexo.
 
 ```{r tabla-bloques}
 t_blq <- data.frame(
@@ -2022,13 +2473,18 @@ tabla(t_blq, paste0("Tabla ", tb("bloques"), ". Síntesis de los cuatro bloques 
       anchos = list("1" = "3.0cm", "2" = "1.6cm", "3" = "3.2cm", "4" = "8.0cm"), tamano = 7.8)
 ```
 
-La preparación de la base se ejecuta desde los microdatos originales en formato Stata sin modificar el archivo fuente, aplicando cuatro controles de calidad: (1) verificación de integridad de registros (ausencia de registros duplicados de entrevistados en la base bifásica y ausencia de códigos fuera del libro de códigos oficial); (2) actualización del nivel educacional heredado de Casen (`educ_recat_casen`) con la pregunta de rectificación de la EBS 2023 (`l4 == 2`, reemplazo por `l5_recat` en `r ent(casos_corregidos_l5)` personas), preservando el código `-77` (*Otra*, `r ent(casos_cod77_educ)` casos) como categoría sustantiva; (3) distinción explícita entre ausencia de dato y los códigos especiales `-88` (*No sabe*) y `-99` (*No responde*), convirtiendo únicamente estos dos en valores faltantes (`NA`) sin imputación arbitraria; y (4) dado que todas las variables son categóricas u ordinales, la detección de valores atípicos (*outliers*) univariados propios de variables continuas se sustituye por la auditoría de códigos especiales (Tabla `r tb("faltantes")` del Anexo), el examen de frecuencias de celdas y el diagnóstico post-estimación ponderado de observaciones influyentes (Etapa 2).
+La preparación de la base se ejecuta desde los microdatos originales en formato Stata sin modificar el archivo fuente, aplicando cuatro controles de calidad:
+
+1. Verificación de integridad de registros (ausencia de registros duplicados de entrevistados en la base bifásica y ausencia de códigos fuera del libro de códigos oficial).
+2. Actualización del nivel educacional heredado de Casen (`educ_recat_casen`) con la pregunta de rectificación de la EBS 2023 (`l4 == 2`, reemplazo por `l5_recat` en `r ent(casos_corregidos_l5)` personas), preservando el código `-77` (Otra, `r ent(casos_cod77_educ)` casos) como categoría sustantiva.
+3. Distinción explícita entre ausencia de dato y los códigos especiales `-88` (No sabe) y `-99` (No responde), convirtiendo únicamente estos dos en valores faltantes (`NA`) sin imputación arbitraria.
+4. Dado que todas las variables son categóricas u ordinales, la detección de valores atípicos (outliers) univariados propios de variables continuas se sustituye por la auditoría de códigos especiales (Tabla `r tb("faltantes")` del Anexo), el examen de frecuencias de celdas y el diagnóstico post-estimación ponderado de observaciones influyentes (Etapa 2).
 
 ## Mecanismo de no respuesta y justificación de casos completos
 
-El desglose completo de valores faltantes (Tabla `r tb("faltantes")` del Anexo) muestra que ninguna variable supera el `r num(max(tabla_faltantes$pct_faltantes), 2)` % de datos perdidos (el máximo corresponde a seguridad caminando de noche, con `r ent(sum(is.na(depurada$h2_c)))` casos) y la pérdida acumulada total es de `r num(100 - pct_completos, 2)` % (`r ent(sum(!depurada$completo))` personas; Tablas `r tb("completos")` y `r tb("cascada")` del Anexo). En la literatura metodológica de datos faltantes, proporciones inferiores al 5 % se consideran reducidas y de impacto inferencial menor bajo mecanismos ignorables (Schafer, 1999; Enders, 2010). Sin embargo, una tasa baja no basta por sí sola: es necesario evaluar formalmente el mecanismo de pérdida, ya sea completamente aleatorio (*missing completely at random, MCAR*), aleatorio condicional (*missing at random, MAR*) o no aleatorio (*missing not at random, MNAR*) (Enders, 2010).
+El desglose completo de valores faltantes (Tabla `r tb("faltantes")` del Anexo) muestra que ninguna variable supera el `r num(max(tabla_faltantes$pct_faltantes), 2)` % de datos perdidos (el máximo corresponde a seguridad caminando de noche, con `r ent(sum(is.na(depurada$h2_c)))` casos) y la pérdida acumulada total es de `r num(100 - pct_completos, 2)` % (`r ent(sum(!depurada$completo))` personas; Tablas `r tb("completos")` y `r tb("cascada")` del Anexo). En la literatura metodológica de datos faltantes, proporciones inferiores al 5 % se consideran reducidas y de impacto inferencial menor bajo mecanismos ignorables (Schafer, 1999; Enders, 2010). Sin embargo, una tasa baja no basta por sí sola: es necesario evaluar formalmente el mecanismo de pérdida, ya sea completamente aleatorio (missing completely at random, MCAR), aleatorio condicional (missing at random, MAR) o no aleatorio (missing not at random, MNAR) (Enders, 2010).
 
-Para ello se construye el indicador de incompletitud $R_i = \mathbf{1}(\text{incompleto})$ y se aplican pruebas chi-cuadrado corregidas de Rao-Scott y regresiones logísticas de diseño (`svyglm`) sobre las variables completamente observadas (Tablas `r tb("raoscott")` y `r tb("waldterm")` del Anexo). El contraste conjunto de Wald arroja $F = `r num(f_wald_global, 2)`$ ($p `r formato_p_txt(p_wald_global)`$), rechazando MCAR: la incompletitud se concentra en adultos mayores que declaran *No sabe / No responde* en seguridad nocturna (sube de `r num(pct_miss_h2c_joven, 2)` % en 18–29 años a `r num(pct_miss_h2c_mayor, 2)` % en 80 años o más).
+Para ello se construye el indicador de incompletitud $R_i = \mathbf{1}(\text{incompleto})$ y se aplican pruebas chi-cuadrado corregidas de Rao-Scott y regresiones logísticas de diseño (`svyglm`) sobre las variables completamente observadas (Tablas `r tb("raoscott")` y `r tb("waldterm")` del Anexo). El contraste conjunto de Wald arroja $F = `r num(f_wald_global, 2)`$ ($p `r formato_p_txt(p_wald_global)`$), rechazando MCAR: la incompletitud se concentra en adultos mayores que declaran «No sabe / No responde» en seguridad nocturna (sube de `r num(pct_miss_h2c_joven, 2)` % en 18–29 años a `r num(pct_miss_h2c_mayor, 2)` % en 80 años o más).
 
 El paso decisivo bajo MAR consiste en verificar si la incompletitud depende de la propia satisfacción residencial una vez condicionada por las covariables observadas (Enders, 2010, sección 2.3). Como muestra la Tabla `r tb("respuesta")`, ninguno de los tres contrastes rechaza la hipótesis nula de independencia (prueba condicional de Wald: $p `r formato_p_txt(as.numeric(wald_y_cond$p))`$).
 
@@ -2066,7 +2522,7 @@ tabla(t_sens, paste0("Tabla ", tb("sensibilidad"), ". Sensibilidad de las estima
 
 ## Ética de datos y evaluación de supuestos de transferencia (T1–T4)
 
-El estudio cumple estrictamente los acuerdos de ética establecidos en el *Data Brief* y la normativa vigente de protección de datos personales. La EBS 2023 y Casen 2022 son fuentes públicas oficiales previamente anonimizadas por el Ministerio de Desarrollo Social y Familia; en ningún momento se procesaron datos identificables de clientes ni bases privadas de la constructora. En consecuencia, no identificar la constructora ni proyectos específicos no constituye una falla del levantamiento, sino una condición legal de resguardo de datos que delimita la validez externa del análisis hacia la población general. Para resguardar el uso ético de los resultados frente a eventuales sobreinterpretaciones comerciales o de intervención directa, la Tabla `r tb("etica")` fija las reglas de lectura válidas e inválidas comprometidas en el *Data Brief*.
+El estudio cumple estrictamente los acuerdos de ética establecidos en el Data Brief y la normativa vigente de protección de datos personales. La EBS 2023 y Casen 2022 son fuentes públicas oficiales previamente anonimizadas por el Ministerio de Desarrollo Social y Familia; en ningún momento se procesaron datos identificables de clientes ni bases privadas de la constructora. En consecuencia, no identificar la constructora ni proyectos específicos no constituye una falla del levantamiento, sino una condición legal de resguardo de datos que delimita la validez externa del análisis hacia la población general. Para resguardar el uso ético de los resultados frente a eventuales sobreinterpretaciones comerciales o de intervención directa, la Tabla `r tb("etica")` fija las reglas de lectura válidas e inválidas comprometidas en el Data Brief.
 
 ```{r tabla-etica}
 t_et <- data.frame(
@@ -2090,9 +2546,9 @@ tabla(t_et, paste0("Tabla ", tb("etica"), ". Reglas de ética de datos y comunic
       anchos = list("1" = "8.0cm", "2" = "8.0cm"), tamano = 7.7)
 ```
 
-Finalmente, extender las asociaciones nacionales de la EBS 2023 como insumo para la cartera de Constructora Independencia descansa en cuatro supuestos de transferencia (T1–T4) declarados en el *Data Brief*, cuya evaluación a la luz de los resultados del estudio se sintetiza a continuación:
+Finalmente, extender las asociaciones nacionales de la EBS 2023 como insumo para la cartera de Constructora Independencia descansa en cuatro supuestos de transferencia (T1–T4) declarados en el Data Brief, cuya evaluación a la luz de los resultados del estudio se sintetiza a continuación:
 
-- T1 (Región: homogeneidad de pesos en el Maule): verificado mediante dos familias de pruebas de Wald bajo diseño (Tabla `r tb("interacciones")` del Anexo): (i) contrastes específicos del Maule, donde no se rechaza homogeneidad conjunta en `Maule × (goteras, frío, arriendo)` ($p `r formato_p_txt(as.numeric(w_mau_all$p))`$), ni en `Maule × goteras` ($p `r formato_p_txt(as.numeric(w_mau_got$p))`$) ni en `Maule × frío` ($p `r formato_p_txt(as.numeric(w_mau_fri$p))`$), con solo una diferencia aislada en `Maule × arriendo` ($p `r formato_p_txt(as.numeric(w_mau_arr$p))`$); y (ii) contrastes macrozonales, donde tampoco se rechaza homogeneidad en `Macrozona × goteras` ($p `r formato_p_txt(as.numeric(w_int_got$p))`$) ni en `Macrozona × frío` ($p `r formato_p_txt(as.numeric(w_int_fri$p))`$). Ambos grupos respaldan transferir los pesos nacionales al Maule.
+- T1 (Región: homogeneidad de pesos en el Maule): no se refuta al 5 % mediante dos familias de pruebas de Wald bajo diseño (Tabla `r tb("interacciones")` del Anexo), aunque con evidencia marginal en el contraste conjunto específico. En la familia del Maule, `Maule × (goteras, frío, arriendo)` no se rechaza por margen estrecho ($p `r formato_p_txt(as.numeric(w_mau_all$p))`$) debido a la diferencia individual en `Maule × arriendo` ($p `r formato_p_txt(as.numeric(w_mau_arr$p))`$), mientras que las carencias constructivas `Maule × goteras` ($p `r formato_p_txt(as.numeric(w_mau_got$p))`$) y `Maule × frío` ($p `r formato_p_txt(as.numeric(w_mau_fri$p))`$) no evidencian heterogeneidad. En la familia macrozonal tampoco se rechaza homogeneidad en `Macrozona × goteras` ($p `r formato_p_txt(as.numeric(w_int_got$p))`$) ni en `Macrozona × frío` ($p `r formato_p_txt(as.numeric(w_int_fri$p))`$), lo que respalda transferir al Maule los pesos nacionales de las deficiencias constructivas.
 - T2 (Tenencia: propietarios de primera vivienda DS19/DS49): el modelo controla explícitamente el régimen de tenencia (liberado por umbral en PPO) y confirma que el arriendo penaliza fuertemente la satisfacción (`r num(alta_emp[clave_emp == "ten_viv_casenArrendada"], 2)` pp). Además, con la misma familia de pruebas de Wald bajo diseño que T1 (Tabla `r tb("interacciones")` del Anexo), no se rechaza que las deficiencias constructivas se asocien igual con la satisfacción en viviendas propias que en el resto: ni en el contraste conjunto `Propia × (goteras, frío, ventilación)` ($p `r formato_p_txt(as.numeric(w_p_all$p))`$) ni en `Propia × goteras` ($p `r formato_p_txt(as.numeric(w_p_got$p))`$), `Propia × frío` ($p `r formato_p_txt(as.numeric(w_p_fri$p))`$) o `Propia × ventilación` ($p `r formato_p_txt(as.numeric(w_p_ven$p))`$).
 - T3 (Perfil socioeconómico: quintiles I a III y hogares subsidiados): el modelo controla simultáneamente por quintil de ingreso autónomo, edad, educación y actividad económica. Con la misma familia de pruebas (Tabla `r tb("interacciones")` del Anexo), no se rechaza homogeneidad en el contraste conjunto `Quintil I–III × (goteras, frío, ventilación)` ($p `r formato_p_txt(as.numeric(w_q_all$p))`$), ni en `Quintil I–III × goteras` ($p `r formato_p_txt(as.numeric(w_q_got$p))`$) o `Quintil I–III × frío` ($p `r formato_p_txt(as.numeric(w_q_fri$p))`$), y tampoco al desagregar los cinco quintiles en `Quintil × goteras` ($p `r formato_p_txt(as.numeric(w_q5_got$p))`$). Se observa una diferencia aislada en `Quintil I–III × ventilación` ($p `r formato_p_txt(as.numeric(w_q_ven$p))`$; OR de la interacción `r num(or_q_ven, 2)`): en los quintiles I a III la asociación de la falta de ventilación con la satisfacción es más débil, por lo que su peso como tercera prioridad debe leerse con cautela para el segmento de clientes de Independencia.
 - T4 (Vivienda nueva vs. parque habitacional total): la EBS no registra antigüedad ni constructora del inmueble; aunque el estado de conservación controla parcialmente el deterioro físico, T4 solo es verificable de manera parcial con la encuesta y exige contrastación directa con los registros internos de posventa de Independencia, recomendación central de la Sección 7.
@@ -2101,7 +2557,7 @@ Finalmente, extender las asociaciones nacionales de la EBS 2023 como insumo para
 
 ## Distribución de la variable respuesta y justificación del logit ordenado
 
-La satisfacción con la vivienda presenta una marcada asimetría hacia las categorías favorables (Tabla `r tb("distribucion")`): en la población adulta representada, el `r num(p_nac_alta, 2)` % se declara *Satisfecho* o *Totalmente satisfecho*, pero apenas el `r num(p_nac_tot, 2)` % alcanza el peldaño superior, mientras la insatisfacción severa (*Totalmente insatisfecho*) reúne solo el `r num(100 * as.numeric(coef(prop_pob))[1], 2)` % (`r ent(min_cat)` personas).
+La satisfacción con la vivienda presenta una marcada asimetría hacia las categorías favorables (Tabla `r tb("distribucion")`): en la población adulta representada, el `r num(p_nac_alta, 2)` % se declara «Satisfecho» o «Totalmente satisfecho», pero apenas el `r num(p_nac_tot, 2)` % alcanza el peldaño superior, mientras la insatisfacción severa («Totalmente insatisfecho») reúne solo el `r num(100 * as.numeric(coef(prop_pob))[1], 2)` % (`r ent(min_cat)` personas).
 
 ```{r tabla-distribucion}
 t8 <- data.frame(
@@ -2116,7 +2572,7 @@ tabla(t8, paste0("Tabla ", tb("distribucion"), ". Distribución de la satisfacci
       alinear = c("l", "c", "r", "r", "r", "r"))
 ```
 
-Dado que la respuesta es discreta y ordenada sin distancias métricas conocidas entre peldaños, un modelo lineal por mínimos cuadrados ordinarios (MCO) impondría intervalos equidistantes arbitrarios y podría predecir valores fuera del rango $[1, 5]$, mientras que colapsar la escala en una respuesta binaria desperdiciaría la distinción estratégica entre *Satisfecho* y *Totalmente satisfecho*. Por ello se adopta el modelo logit ordenado (*ordered logit*) de probabilidades acumuladas (McCullagh, 1980). La elección del enlace *logit* frente al *probit* utilizado en trabajos como Manríquez García (2023) se fundamenta en tres argumentos: (1) interpretabilidad directa de $\exp(\beta)$ como razón de probabilidades (*odds ratio, OR*) (Agresti, 2013; Hosmer et al., 2013; Diaz-Serrano, 2009); (2) continuidad directa con la relajación parcial de líneas paralelas de la Etapa 3 (Williams, 2006); y (3) virtual indistinguibilidad empírica entre las colas de las distribuciones logística y normal estándar en términos de bondad de ajuste (Agresti, 2013).
+Dado que la respuesta es discreta y ordenada sin distancias métricas conocidas entre peldaños, un modelo lineal por mínimos cuadrados ordinarios (MCO) impondría intervalos equidistantes arbitrarios y podría predecir valores fuera del rango $[1, 5]$, mientras que colapsar la escala en una respuesta binaria desperdiciaría la distinción estratégica entre «Satisfecho» y «Totalmente satisfecho». Por ello se adopta el modelo logit ordenado (ordered logit) de probabilidades acumuladas (McCullagh, 1980). La elección del enlace logit frente al probit utilizado en trabajos como Manríquez García (2023) se fundamenta en tres argumentos: (1) interpretabilidad directa de $\exp(\beta)$ como razón de probabilidades (odds ratio, OR) (Agresti, 2013; Hosmer et al., 2013; Diaz-Serrano, 2009); (2) continuidad directa con la relajación parcial de líneas paralelas de la Etapa 3 (Williams, 2006); y (3) virtual indistinguibilidad empírica entre las colas de las distribuciones logística y normal estándar en términos de bondad de ajuste (Agresti, 2013).
 
 El modelo base se especifica mediante la función enlace (1), las probabilidades acumuladas (2), el predictor lineal de odds proporcionales (3) y las probabilidades de categoría (4):
 
@@ -2148,23 +2604,23 @@ tabla(t9, paste0("Tabla ", tb("especificaciones"), ". Comparación de especifica
       alinear = c("l", "c", "c", "r", "l", "r", "r", "r"))
 ```
 
-Cada bloque incorporado reduce la pseudo-devianza y resulta conjuntamente significativo bajo diseño muestral (persona y hogar: $p `r formato_p_txt(as.numeric(wald_blq_per$p))`$; entorno: $p `r formato_p_txt(as.numeric(wald_blq_ent$p))`$; territorio: $p `r formato_p_txt(as.numeric(wald_blq_ter$p))`$). Se adopta M4 como modelo base porque el posicionamiento regional es objeto directo de la pregunta de investigación y su bloque territorial es estadísticamente significativo. Con honestidad metodológica, el pseudo-$R^2$ de McFadden (`r num(r2_mcf[4], 2)`) indica que una fracción mayoritaria de la devianza nula permanece sin explicar por las `r length(predictores)` variables medidas: el modelo identifica con precisión asociaciones poblacionales promedio, no predicciones deterministas a nivel individual. Los `r length(cortes)` puntos de corte estrictamente ordenados (`r paste(num(cortes, 2), collapse = " < ")`) y los `r length(coef_base)` coeficientes del modelo base se documentan en la Tabla `r tb("coefbase")` del Anexo.
+Cada bloque incorporado reduce la pseudo-devianza y resulta conjuntamente significativo bajo diseño muestral (persona y hogar: $p `r formato_p_txt(as.numeric(wald_blq_per$p))`$; entorno: $p `r formato_p_txt(as.numeric(wald_blq_ent$p))`$; territorio: $p `r formato_p_txt(as.numeric(wald_blq_ter$p))`$). Se adopta M4 como modelo base porque el posicionamiento regional es objeto directo de la pregunta de investigación y su bloque territorial es estadísticamente significativo bajo diseño, aun cuando los criterios de información sin ponderar favorecen especificaciones más parsimoniosas: el AIC se minimiza en `r etiq_esp(mejor_aic)` (M4 queda a $\Delta\mathrm{AIC} = `r num(delta_m4, 2)`$) y el BIC en `r etiq_esp(mejor_bic)`, porque ambos penalizan los `r n_param_reg` parámetros del bloque territorial sin incorporar la información del diseño muestral que sí recoge el contraste de Wald. Cabe precisar que el pseudo-$R^2$ de McFadden (`r num(r2_mcf[4], 2)`) indica que una fracción mayoritaria de la devianza nula permanece sin explicar por las `r length(predictores)` variables medidas: el modelo identifica con precisión asociaciones poblacionales promedio, no predicciones deterministas a nivel individual. Los `r length(cortes)` puntos de corte estrictamente ordenados (`r paste(num(cortes, 2), collapse = " < ")`) y los `r length(coef_base)` coeficientes del modelo base se documentan en la Tabla `r tb("coefbase")` del Anexo.
 
 ## Verificación de supuestos estructurales del modelo base
 
 Antes de interpretar cualquier coeficiente, se somete el modelo base a la comprobación formal de cinco supuestos estructurales y un diagnóstico post-estimación de influencia:
 
-1. Naturaleza ordinal de la respuesta: verificada por construcción y ausencia de categorías vacías (mínimo `r ent(min_cat)` casos en *Totalmente insatisfecho*; Tabla `r tb("distribucion")`).
-2. Dependencia por diseño muestral: el efecto de diseño (*design effect, DEFF*), definido en (6), compara la varianza bajo muestreo complejo con la de una muestra aleatoria simple del mismo tamaño:
+1. Naturaleza ordinal de la respuesta: verificada por construcción y ausencia de categorías vacías (mínimo `r ent(min_cat)` casos en «Totalmente insatisfecho»; Tabla `r tb("distribucion")`).
+2. Dependencia por diseño muestral: el efecto de diseño (design effect, DEFF), definido en (6), compara la varianza bajo muestreo complejo con la de una muestra aleatoria simple del mismo tamaño:
    $$\mathrm{DEFF} = \frac{\widehat{\mathrm{Var}}_{\text{diseño}}(\hat{\theta})}{\widehat{\mathrm{Var}}_{\text{simple}}(\hat{\theta})} \tag{6}$$
    Los valores fluctúan entre `r num(deff_min, 2)` y `r num(deff_max, 2)` (Tabla `r tb("deff")` del Anexo), elevando los errores estándar entre `r num(100*(sqrt(deff_min)-1), 2)` % y `r num(100*(sqrt(deff_max)-1), 2)` %. Esto invalida la inferencia simple y confirma la obligatoriedad de estimar con diseño complejo y `r ent(gl_diseno)` grados de libertad.
-3. Ausencia de multicolinealidad severa: para predictores categóricos politómicos, el factor de inflación de la varianza clásico ($\mathrm{VIF}_j = (1 - R_j^2)^{-1}$) se reemplaza por el factor de inflación de la varianza generalizado (*generalized variance inflation factor, GVIF*) y su versión ajustada a la escala de un error estándar (Fox y Monette, 1992), ecuaciones (7)–(8):
+3. Ausencia de multicolinealidad severa: para predictores categóricos politómicos, el factor de inflación de la varianza clásico ($\mathrm{VIF}_j = (1 - R_j^2)^{-1}$) se reemplaza por el factor de inflación de la varianza generalizado (generalized variance inflation factor, GVIF) y su versión ajustada a la escala de un error estándar (Fox y Monette, 1992), ecuaciones (7)–(8):
    $$\mathrm{GVIF}_j = \frac{\det \mathbf{R}_{jj}\,\det \mathbf{R}_{--}}{\det \mathbf{R}}, \qquad \mathrm{GVIF}_{\text{ajust},j} = \mathrm{GVIF}_j^{\,1/(2 d_j)} \tag{7–8}$$
    donde $d_j$ son los grados de libertad del predictor $j$. Siguiendo los umbrales de referencia de O'Brien (2007), que distinguen zona irrelevante $< 2{,}24$ ($\mathrm{VIF} < 5$), revisión $[2{,}24;\, 3{,}16)$ y corrección $\ge 3{,}16$ ($\mathrm{VIF} \ge 10$), el máximo observado en todo el modelo corresponde a `r var_max_gvif` con `r num(max_gvif, 2)` (Tabla `r tb("gvif")` del Anexo), descartando problemas de colinealidad.
-4. Adecuación de celdas y observaciones influyentes: el cruce bivariado registra `r total_separacion` categorías con separación completa y solo `r total_vacias` celda vacía (`Hacinamiento crítico × Totalmente insatisfecho`; Tabla `r tb("celdas")` del Anexo), con una razón entre el error estándar máximo y la mediana de `r num(ee_max / ee_mediana, 2)`. En el chequeo post-estimación ponderado sobre los cuatro cortes binarios (Tabla `r tb("influencia")` del Anexo), la distancia de Cook máxima es `r num(max_cook, 2)` (muy por debajo de 0,50) y recortar el 1 % superior de los factores de expansión mantiene una correlación de coeficientes de $r = `r num(cor_pesos_ext, 2)`$ (diferencia máxima `r num(max_dif_pesos, 2)` en escala logit).
-5. Odds proporcionales (*proportional odds*) bajo diseño muestral: la ecuación (3) exige $\boldsymbol{\beta}_1 = \boldsymbol{\beta}_2 = \boldsymbol{\beta}_3 = \boldsymbol{\beta}_4 = \boldsymbol{\beta}$ (ec. 9). En lugar del test ordinario de Brant (1990) sin ponderar (que infla falsos positivos cuando $\mathrm{DEFF} > 1$), se contrasta el paralelismo directamente bajo diseño complejo (`svy_vglm`) liberando cada predictor por vez mediante el estadístico de Wald de diseño (10):
+4. Adecuación de celdas y observaciones influyentes: el cruce bivariado registra `r total_separacion` categorías con separación completa y solo `r total_vacias` celda vacía (`Hacinamiento crítico × Totalmente insatisfecho`), junto a `r total_menor5` celdas con menos de cinco casos (Tabla `r tb("celdas")` del Anexo), con una razón entre el error estándar máximo y la mediana de `r num(ee_max / ee_mediana, 2)`. En el chequeo post-estimación ponderado sobre los cuatro cortes binarios (Tabla `r tb("influencia")` del Anexo), la distancia de Cook máxima es `r num(max_cook, 2)` (muy por debajo de 0,50) y recortar el 1 % superior de los factores de expansión mantiene una correlación de coeficientes de $r = `r num(cor_pesos_ext, 2)`$ (diferencia máxima `r num(max_dif_pesos, 2)` en escala logit).
+5. Odds proporcionales (proportional odds) bajo diseño muestral: la ecuación (3) exige $\boldsymbol{\beta}_1 = \boldsymbol{\beta}_2 = \boldsymbol{\beta}_3 = \boldsymbol{\beta}_4 = \boldsymbol{\beta}$ (ec. 9). En lugar del test ordinario de Brant (1990) sin ponderar (que infla falsos positivos cuando $\mathrm{DEFF} > 1$), se contrasta el paralelismo directamente bajo diseño complejo (`svy_vglm`) liberando cada predictor por vez mediante el estadístico de Wald de diseño (10):
    $$F_v = \frac{1}{r_v}\left(\mathbf{D}_v\hat{\boldsymbol{\theta}}_v\right)^{\top}\left(\mathbf{D}_v\,\widehat{\mathbf{V}}_{\text{diseño}}\,\mathbf{D}_v^{\top}\right)^{-1}\left(\mathbf{D}_v\hat{\boldsymbol{\theta}}_v\right) \tag{10}$$
-   contrastado frente a $F_{r_v, \, `r ent(gl_diseno)`}$ ($r_v = 3 d_v$). Descartando el artefacto de separación en hacinamiento por su única celda vacía, `r length(viola_diseno)` de `r length(predictores)` variables rechazan paralelismo ($p < 0{,}05$) (Tabla `r tb("waldpo")` y cortes binarios `svyglm` en Tabla `r tb("cortesdiseno")` del Anexo), mientras que la región ($p `r formato_p_txt(p_reg_po)`$), el frío y la ventilación sí respetan el supuesto.
+   contrastado frente a $F_{r_v, \, `r ent(gl_diseno)`}$ ($r_v = 3 d_v$). Descartando por criterio general los predictores con alguna celda vacía en el cruce con la respuesta (solo `r nombre(var_celda_vacia)`, cuyo contraste mide separación y no incumplimiento del supuesto; Agresti, 2013; Hosmer et al., 2013), `r length(viola_diseno)` de `r length(predictores)` variables rechazan paralelismo ($p < 0{,}05$) (Tabla `r tb("waldpo")` y cortes binarios `svyglm` en Tabla `r tb("cortesdiseno")` del Anexo), mientras que la región ($p `r formato_p_txt(p_reg_po)`$), el frío y la ventilación sí respetan el supuesto.
 
 La Tabla `r tb("sintesis")` consolida todos los diagnósticos metodológicos del informe, incluyendo los criterios de admisibilidad probabilística del PPO y normalización de índices verificados en las Etapas 3 y 4.
 
@@ -2195,7 +2651,7 @@ t21 <- data.frame(
     paste0(total_separacion, " separaciones; Cook máx. ", num(max_cook, 2), "; r = ", num(cor_pesos_ext, 2)),
     paste0(length(viola_diseno), " variables rechazan (p < 0,05); región p ", formato_p_txt(p_reg_po)),
     paste0("P mín. = ", num(100 * min(prob_pred), 4), " % > 0 (", length(liberadas), " liberadas)"),
-    paste0("13 carencias vivienda; r(PPO, sat.) = ", num(r_ppo_sat, 2), "; ρ = ", num(rho_ppo_xgb, 2))
+    paste0(length(def_constructivas), " deficiencias constructivas; r(PPO, sat.) = ", num(r_ppo_sat, 2), "; ρ = ", num(rho_ppo_xgb, 2))
   ),
   `Decisión` = c(
     "Cumple",
@@ -2204,7 +2660,7 @@ t21 <- data.frame(
     "Cumple",
     "No cumple → paso a PPO",
     "Cumple (todas en [0, 1])",
-    "Comparables solo por rango"
+    "Comparables por tramo (terciles)"
   ),
   check.names = FALSE)
 tabla(t21, paste0("Tabla ", tb("sintesis"), ". Síntesis integral de verificación de supuestos del modelo base, admisibilidad PPO y criterios de índices."),
@@ -2216,7 +2672,7 @@ tabla(t21, paste0("Tabla ", tb("sintesis"), ". Síntesis integral de verificaci�
 
 ## Selección del modelo de odds parcialmente proporcionales (PPO)
 
-El rechazo del supuesto de paralelismo en `r length(viola_diseno)` variables invalida restringir todos los coeficientes a una pendiente común, pero tampoco justifica abandonar la estructura ordinal mediante un modelo logit multinomial, que ignoraría el orden de la escala y dispararía los parámetros desde `r ent(q_base)` hasta `r ent(length(cortes) * (1 + length(coef_base)))`, consumiendo grados de libertad innecesariamente en covariables proporcionales (incluida la región). La solución estadísticamente eficiente es el modelo de odds parcialmente proporcionales (*partial proportional odds, PPO*; Williams, 2006, 2016), que relaja la restricción únicamente donde la evidencia bajo diseño lo exige:
+El rechazo del supuesto de paralelismo en `r length(viola_diseno)` variables invalida restringir todos los coeficientes a una pendiente común, pero tampoco justifica abandonar la estructura ordinal mediante un modelo logit multinomial, que ignoraría el orden de la escala y dispararía los parámetros desde `r ent(q_base)` hasta `r ent(length(cortes) * (1 + length(coef_base)))`, consumiendo grados de libertad innecesariamente en covariables proporcionales (incluida la región). La solución estadísticamente eficiente es el modelo de odds parcialmente proporcionales (partial proportional odds, PPO; Williams, 2006, 2016), que relaja la restricción únicamente donde la evidencia bajo diseño lo exige:
 
 $$\operatorname{logit}\!\left(\gamma_{ik}\right) = \alpha_k - \mathbf{x}_i^{\top}\boldsymbol{\beta} - \mathbf{z}_i^{\top}\boldsymbol{\delta}_k, \qquad k = 1, 2, 3, 4 \tag{11}$$
 
@@ -2260,11 +2716,11 @@ tabla(t23, paste0("Tabla ", tb("ajustefinal"), ". Comparación bajo diseño mues
 
 ## Lectura de razones de probabilidades (OR) proporcionales y por umbral
 
-El detalle íntegro de los `r n_param_ppo` parámetros del modelo PPO (`r n_cortes_ppo` puntos de corte, pruebas parciales de Wald por bloque, `r n_prop_ppo` OR proporcionales, OR por umbral, `r n_delta_ppo` coeficientes $\hat{\delta}_k$ en escala logit y ecuación lineal expandida) se presenta en las Tablas `r tb("cortesfinal")` a `r tb("deltalib")` del Anexo. A nivel sustantivo, una razón de probabilidades (*odds ratio, OR*) menor que 1 indica menor probabilidad de superar un umbral de satisfacción respecto de la categoría de referencia, manteniendo constantes las demás covariables. Entre las variables proporcionales (Tabla `r tb("orprop")` del Anexo), haber pasado frío dentro de la vivienda presenta $\mathrm{OR} = `r num(or_de("vv2Si"), 2)`$ (`r ic_de("vv2Si")`, reducción de `r num(100 * (1 - or_de("vv2Si")), 0)` % en los odds de superar cada umbral), escasez o falta de ventilación registra $\mathrm{OR} = `r num(or_de("vv1_cSi"), 2)`$ (`r ic_de("vv1_cSi")`) y escasez de luz natural $\mathrm{OR} = `r num(or_de("vv1_bSi"), 2)`$ (`r ic_de("vv1_bSi")`), mientras que pertenecer al quintil V frente al quintil I alcanza $\mathrm{OR} = `r num(or_de("qaut_casenV"), 2)`$ (`r ic_de("qaut_casenV")`). Pasar calor dentro de la vivienda y los indicadores de inseguridad heredados de Casen no se distinguen estadísticamente de 1.
+El detalle íntegro de los `r n_param_ppo` parámetros del modelo PPO (`r n_cortes_ppo` puntos de corte, pruebas parciales de Wald por bloque, `r n_prop_ppo` OR proporcionales, OR por umbral, `r n_delta_ppo` coeficientes $\hat{\delta}_k$ en escala logit y ecuación lineal expandida) se presenta en las Tablas `r tb("cortesfinal")` a `r tb("deltalib")` del Anexo. A nivel sustantivo, una razón de probabilidades (odds ratio, OR) menor que 1 indica menor probabilidad de superar un umbral de satisfacción respecto de la categoría de referencia, manteniendo constantes las demás covariables. Entre las variables proporcionales (Tabla `r tb("orprop")` del Anexo), haber pasado frío dentro de la vivienda presenta $\mathrm{OR} = `r num(or_de("vv2Si"), 2)`$ (`r ic_de("vv2Si")`, reducción de `r num(100 * (1 - or_de("vv2Si")), 0)` % en los odds de superar cada umbral), escasez o falta de ventilación registra $\mathrm{OR} = `r num(or_de("vv1_cSi"), 2)`$ (`r ic_de("vv1_cSi")`) y escasez de luz natural $\mathrm{OR} = `r num(or_de("vv1_bSi"), 2)`$ (`r ic_de("vv1_bSi")`), mientras que pertenecer al quintil V frente al quintil I alcanza $\mathrm{OR} = `r num(or_de("qaut_casenV"), 2)`$ (`r ic_de("qaut_casenV")`). Pasar calor dentro de la vivienda y los indicadores de inseguridad heredados de Casen no se distinguen estadísticamente de 1.
 
-En las `r length(liberadas)` variables liberadas, la Figura `r fg("umbrales")` (respaldada por la Tabla `r tb("orumbral")` del Anexo) evidencia por qué el supuesto proporcional era insuficiente: goteras, humedad o deterioro de cimientos penalizan la satisfacción en toda la escala, pero su asociación es más aguda en los umbrales intermedios ($\mathrm{OR} = `r num(or_de("vv1_aSi:2"), 2)`$ y `r num(or_de("vv1_aSi:3"), 2)`) que en el corte superior ($\mathrm{OR} = `r num(or_de("vv1_aSi:4"), 2)`$); el arriendo frente a vivienda propia profundiza su brecha conforme asciende la escala (de `r num(or_de("ten_viv_casenArrendada:2"), 2)` en umbral 2 a `r num(or_de("ten_viv_casenArrendada:4"), 2)` en umbral 4, en línea con Diaz-Serrano, 2009 y MacIsaac, 2024); y los ruidos molestos pesan en los primeros tres umbrales pero se diluyen en el cuarto (`r num(or_de("vv1_dSi:4"), 2)` `r ic_de("vv1_dSi:4")`). Dos cautelas menores deben observarse: contaminación del aire exhibe OR levemente superiores a 1 en los umbrales 2 y 4 (asociación residual menor tras controlar por ambiente comunal y basura), y el tramo de 80 años o más presenta un intervalo muy amplio en el umbral 1 por contar solo con cuatro casos en *Totalmente insatisfecho* (Tabla `r tb("celdas")` del Anexo).
+En las `r length(liberadas)` variables liberadas, la Figura `r fg("umbrales")` (respaldada por la Tabla `r tb("orumbral")` del Anexo) evidencia por qué el supuesto proporcional era insuficiente. Goteras, humedad o deterioro de cimientos penalizan la satisfacción en toda la escala, pero su asociación es más aguda en los umbrales intermedios ($\mathrm{OR} = `r num(or_de("vv1_aSi:2"), 2)`$ y `r num(or_de("vv1_aSi:3"), 2)`) que en el corte superior ($\mathrm{OR} = `r num(or_de("vv1_aSi:4"), 2)`$). Por su parte, el arriendo frente a vivienda propia profundiza su brecha conforme asciende la escala (de `r num(or_de("ten_viv_casenArrendada:2"), 2)` en umbral 2 a `r num(or_de("ten_viv_casenArrendada:4"), 2)` en umbral 4, en línea con Diaz-Serrano, 2009 y MacIsaac, 2024), mientras que los ruidos molestos pesan en los primeros tres umbrales pero se diluyen en el cuarto (`r num(or_de("vv1_dSi:4"), 2)` `r ic_de("vv1_dSi:4")`). Dos cautelas menores deben observarse: contaminación del aire exhibe OR levemente superiores a 1 en los umbrales 2 y 4 (asociación residual menor tras controlar por ambiente comunal y basura), y el tramo de 80 años o más presenta un intervalo muy amplio en el umbral 1 por contar solo con cuatro casos en «Totalmente insatisfecho» (Tabla `r tb("celdas")` del Anexo).
 
-```{r f1-umbrales, fig.width = 10, fig.height = 7.4, out.width = "88%", fig.cap = paste0("Figura ", fg("umbrales"), ". Razones de probabilidades (OR) e intervalos de confianza al 95 % de las ocho variables liberadas por umbral de satisfacción (escala logarítmica; línea punteada en OR = 1). Fuente: Elaboración propia a partir de la EBS 2023.")}
+```{r f1-umbrales, fig.width = 10, fig.height = 7.4, out.width = "88%", fig.cap = paste0("Figura ", fg("umbrales"), ". Razones de probabilidades (OR) e intervalos de confianza al 95 % de las ", length(liberadas), " variables liberadas por umbral de satisfacción (escala logarítmica; línea punteada en OR = 1). Fuente: Elaboración propia a partir de la EBS 2023.")}
 n_fil_f1 <- ceiling(length(liberadas) / 3)
 par(mfrow = c(n_fil_f1, 3), mar = c(3.8, 4.0, 2.6, 0.8), cex.main = 0.88)
 for (v in liberadas) {
@@ -2292,13 +2748,13 @@ for (v in liberadas) {
 
 ## Traducción a puntos porcentuales: efectos marginales promedio (EMP)
 
-Para traducir los coeficientes a la escala directa que requiere la toma de decisiones gerenciales, se calculan los efectos marginales promedio (*average marginal effects, AME* / EMP) en puntos porcentuales (Arel-Bundock et al., 2024), ecuación (12):
+Para traducir los coeficientes a la escala directa que requiere la toma de decisiones gerenciales, se calculan los efectos marginales promedio (average marginal effects, AME / EMP) en puntos porcentuales (Arel-Bundock et al., 2024), ecuación (12):
 
 $$\mathrm{EMP}_{j}(c) = 100 \times \frac{\sum_{i=1}^{n} w_i \left[\hat{P}\!\left(Y_i = j \mid v_i = c,\, \mathbf{u}_i\right) - \hat{P}\!\left(Y_i = j \mid v_i = r,\, \mathbf{u}_i\right)\right]}{\sum_{i=1}^{n} w_i} \tag{12}$$
 
 Cada $\mathrm{EMP}_{Y\ge 4}(c)$ compara la probabilidad predicha de satisfacción alta ($Y \ge 4$) evaluando a toda la población con la carencia $c$ frente a su categoría de referencia $r$, manteniendo el resto de las covariables $\mathbf{u}_i$ en sus valores observados. Los intervalos de confianza al 95 % propagan la matriz de covarianzas de diseño del modelo PPO mediante simulación paramétrica ($B = `r ent(B_sim)`$ extracciones multivariantes).
 
-La Tabla `r tb("emp")` y la Figura `r fg("emp")` muestran dos hallazgos centrales (el detalle de IC 95 % por las cinco categorías individuales aparece en la Tabla `r tb("empic")` del Anexo): (1) fuera de los atributos constructivos, hacinamiento crítico (`r num(-emp_hac_crit, 2)` pp, con IC amplio por baja frecuencia) y arriendo (`r num(-emp_arr, 2)` pp) exhiben las mayores brechas estructurales; (2) dentro de las deficiencias constructivas controlables en especificación técnica, goteras, humedad o deterioro de cimientos lideran con `r num(-emp_goteras, 2)` pp (IC 95 % [`r num(emp_ic_inf[clave_emp == "vv1_aSi"], 2)`; `r num(emp_ic_sup[clave_emp == "vv1_aSi"], 2)`]), equivalente a `r num(emp_goteras / emp_frio, 2)` veces la brecha de pasar frío (`r num(-emp_frio, 2)` pp) y `r num(emp_goteras / emp_ventil, 2)` veces la de escasez o falta de ventilación (`r num(-emp_ventil, 2)` pp). En un segundo escalón significativo aparecen carencia en conservación (`r num(-emp_conserv, 2)` pp), ruidos molestos (`r num(-emp_ruido, 2)` pp) y poca luz natural (`r num(-emp_luz, 2)` pp), mientras que pasar calor (`r num(-emp_calor, 2)` pp) y hacinamiento alto no se distinguen de cero. Cada EMP compara una sola condición manteniendo las demás en sus valores observados; como el modelo es aditivo en la escala *logit* y no en la de probabilidades, los EMP de varias deficiencias no se suman para anticipar el efecto de presentarlas de forma simultánea.
+La Tabla `r tb("emp")` y la Figura `r fg("emp")` muestran dos hallazgos centrales (el detalle de IC 95 % por las cinco categorías individuales aparece en la Tabla `r tb("empic")` del Anexo): (1) fuera de los atributos constructivos, el arriendo exhibe la mayor brecha estructural estimada con precisión (`r num(-emp_arr, 2)` pp), mientras que el hacinamiento crítico registra el mayor valor puntual del informe (`r num(-emp_hac_crit, 2)` pp) sobre una base empírica frágil: lo sustentan `r ent(n_hac_crit)` casos completos, concentra la única celda vacía del cruce con la respuesta (configuración en la que las estimaciones se vuelven numéricamente inestables; Agresti, 2013; Hosmer et al., 2013) y su intervalo de confianza es `r num(amplitud_hac / amplitud_got, 1)` veces más ancho que el de goteras, humedad o deterioro de cimientos; además el gradiente no es monótono (hacinamiento medio `r num(-emp_hac_medio, 2)` pp con `r ent(n_hac_medio)` casos y hacinamiento alto indistinguible de cero con `r ent(n_hac_alto)` casos), de modo que esta magnitud se consigna como señal de alerta y no como base de priorización, siguiendo el criterio de declarar explícitamente las estimaciones de fiabilidad insuficiente en lugar de presentarlas sin advertencia (Instituto Nacional de Estadísticas, 2020); (2) dentro de las deficiencias constructivas controlables en especificación técnica, goteras, humedad o deterioro de cimientos lideran con `r num(-emp_goteras, 2)` pp (IC 95 % [`r num(emp_ic_inf[clave_emp == "vv1_aSi"], 2)`; `r num(emp_ic_sup[clave_emp == "vv1_aSi"], 2)`]), equivalente a `r num(emp_goteras / emp_frio, 2)` veces la brecha de pasar frío (`r num(-emp_frio, 2)` pp) y `r num(emp_goteras / emp_ventil, 2)` veces la de escasez o falta de ventilación (`r num(-emp_ventil, 2)` pp). En un segundo escalón significativo aparecen carencia en conservación (`r num(-emp_conserv, 2)` pp), ruidos molestos (`r num(-emp_ruido, 2)` pp) y poca luz natural (`r num(-emp_luz, 2)` pp), mientras que pasar calor (`r num(-emp_calor, 2)` pp) y hacinamiento alto no se distinguen de cero. Cada EMP compara una sola condición manteniendo las demás en sus valores observados; como el modelo es aditivo en la escala logit y no en la de probabilidades, los EMP de varias deficiencias no se suman para anticipar el efecto de presentarlas de forma simultánea.
 
 ```{r tabla-emp}
 t_emp_cuerpo <- t26_ord[, c("Variable", "Categoría comparada", "Totalmente insatisfecho",
@@ -2308,7 +2764,11 @@ names(t_emp_cuerpo)[3:7] <- c("Tot. ins.", "Insat.", "Indif.", "Satisf.", "Tot. 
 tabla(t_emp_cuerpo,
       paste0("Tabla ", tb("emp"), ". Efectos marginales promedio (EMP) de las deficiencias y tenencia de la vivienda sobre la satisfacción (en pp) e IC 95 % de diseño (B = 2 000)."),
       alinear = c("l", "l", "r", "r", "r", "r", "r", "r", "r"),
-      nota = "Elaboración propia (EBS 2023). IC 95 % de diseño por simulación paramétrica (B = 2 000). IC 95 % por categoría individual en Tabla A20 del Anexo.",
+      nota = paste0("Elaboración propia (EBS 2023). IC 95 % de diseño por simulación paramétrica (B = 2 000). ",
+                    "IC 95 % por categoría individual en Tabla ", tb("empic"), " del Anexo. ",
+                    "La categoría Hacinamiento crítico se estima sobre ", ent(n_hac_crit),
+                    " casos completos y concentra la única celda vacía del cruce con la respuesta: ",
+                    "su EMP es de magnitud alta pero inestable y no sustenta recomendaciones."),
       tamano = 7.4)
 ```
 
@@ -2343,15 +2803,15 @@ legend("bottomleft",
 
 # Etapa 3B. Validación fuera de muestra y contraste con XGBoost
 
-Para evaluar si interacciones de orden superior o relaciones no lineales omitidas por la forma aditiva del PPO aportan mayor poder predictivo, y para triangular las prioridades constructivas sin depender de un único supuesto funcional, se contrasta el PPO frente a potenciación extrema del gradiente (*extreme gradient boosting, XGBoost*; Chen y Guestrin, 2016; Ramadhan y Putrada, 2023; Susanty y Silaban, 2026). En la iteración $t$, XGBoost minimiza la función objetivo regularizada ponderada por factores de expansión normalizados $w_i$ (ec. 13):
+Para evaluar si interacciones de orden superior o relaciones no lineales omitidas por la forma aditiva del PPO aportan mayor poder predictivo, y para triangular las prioridades constructivas sin depender de un único supuesto funcional, se contrasta el PPO frente a potenciación extrema del gradiente (extreme gradient boosting, XGBoost; Chen y Guestrin, 2016; Ramadhan y Putrada, 2023; Susanty y Silaban, 2026). En la iteración $t$, XGBoost minimiza la función objetivo regularizada ponderada por factores de expansión normalizados $w_i$ (ec. 13):
 
 $$\mathcal{L}^{(t)} = \sum_{i=1}^{n} w_i \, l\!\left(y_i,\, \hat{y}_i^{(t-1)} + f_t(\mathbf{x}_i)\right) + \gamma_{\text{XGB}} T_t + \frac{1}{2}\lambda \sum_{m=1}^{T_t} \omega_{tm}^2 + \alpha_{\text{XGB}} \sum_{m=1}^{T_t} \lvert \omega_{tm} \rvert \tag{13}$$
 
-donde $l(\cdot)$ es la pérdida logarítmica multiclase (*log-loss*) bajo `multi:softprob`, $T_t$ el número de hojas y $(\gamma_{\text{XGB}}, \lambda, \alpha_{\text{XGB}})$ las penalizaciones de complejidad y regularización $L_2$/$L_1$.
+donde $l(\cdot)$ es la pérdida logarítmica multiclase (log-loss) bajo `multi:softprob`, $T_t$ el número de hojas y $(\gamma_{\text{XGB}}, \lambda, \alpha_{\text{XGB}})$ las penalizaciones de complejidad y regularización $L_2$/$L_1$.
 
-Para una validación fuera de muestra (*out-of-sample validation*) libre de fuga espacial entre vecinos del mismo conglomerado, la muestra se dividió mediante partición 80/20 agrupada por UPM y estratificada por estrato de diseño (`r ent(n_entrena)` personas en entrenamiento y `r ent(n_prueba)` en prueba independiente; exactamente `r traslape_upm` UPM compartidas y discrepancia máxima de `r num(max_dif_part, 2)` pp en la distribución de respuesta; Tabla `r tb("particion3b")` del Anexo). En entrenamiento, el PPO se reestimó íntegro y XGBoost se calibró mediante validación cruzada de 5 pliegues agrupada por UPM (`r traslape_cv` traslapes) sobre `r nrow(grilla)` configuraciones (óptimo: `max_depth` = `r mejor_cfg$max_depth`, $\eta = `r num(mejor_cfg$eta, 2)`$, `min_child_weight` = `r mejor_cfg$min_child_weight`, `nrounds` = `r mejor_cfg$nrounds` árboles, pérdida CV = `r num(mejor_cfg$cv_mlogloss, 2)`).
+Para una validación fuera de muestra (out-of-sample validation) libre de fuga espacial entre vecinos del mismo conglomerado, la muestra se dividió mediante partición 80/20 agrupada por UPM y estratificada por estrato de diseño (`r ent(n_entrena)` personas en entrenamiento y `r ent(n_prueba)` en prueba independiente; exactamente `r traslape_upm` UPM compartidas y discrepancia máxima de `r num(max_dif_part, 2)` pp en la distribución de respuesta; Tabla `r tb("particion3b")` del Anexo). En entrenamiento, el PPO se reestimó íntegro y XGBoost se calibró mediante validación cruzada de 5 pliegues agrupada por UPM (`r traslape_cv` traslapes) sobre `r nrow(grilla)` configuraciones (óptimo: `max_depth` = `r mejor_cfg$max_depth`, $\eta = `r num(mejor_cfg$eta, 2)`$, `min_child_weight` = `r mejor_cfg$min_child_weight`, `nrounds` = `r mejor_cfg$nrounds` árboles, pérdida CV = `r num(mejor_cfg$cv_mlogloss, 2)`).
 
-La Tabla `r tb("desempeno3b")` compara el clasificador nulo, el PPO y XGBoost sobre la prueba independiente usando errores estándar de diseño y remuestreo bootstrap estratificado por conglomerados (*stratified cluster bootstrap*, $B = `r B_boot_auc`$) para el área bajo la curva ROC (*AUC-ROC*) ponderada en alerta de insatisfacción ($Y \le 2$). Frente al clasificador nulo, ambos modelos reducen sustantivamente la pérdida logarítmica (de `r num(ll_nul["mu"], 2)` a `r num(eval_ppo$logloss, 2)` y `r num(eval_xgb$logloss, 2)`) y elevan el AUC-ROC de 0,50 a `r num(eval_ppo$auc_pond, 2)` y `r num(eval_xgb$auc_pond, 2)`. Crucialmente, en ninguna métrica existe ventaja estadísticamente distinguible de cero entre XGBoost y PPO (todos los IC 95 % de la diferencia contienen el cero). Por ello se conserva el PPO como modelo principal: ofrece idéntica capacidad discriminativa sumando interpretabilidad directa e inferencia válida bajo muestreo complejo.
+La Tabla `r tb("desempeno3b")` compara el clasificador nulo, el PPO y XGBoost sobre la prueba independiente usando errores estándar de diseño y remuestreo bootstrap estratificado por conglomerados (stratified cluster bootstrap, $B = `r B_boot_auc`$) para el área bajo la curva ROC (AUC-ROC) ponderada en alerta de insatisfacción ($Y \le 2$). Frente al clasificador nulo, ambos modelos reducen sustantivamente la pérdida logarítmica (de `r num(ll_nul["mu"], 2)` a `r num(eval_ppo$logloss, 2)` y `r num(eval_xgb$logloss, 2)`) y elevan el AUC-ROC de 0,50 a `r num(eval_ppo$auc_pond, 2)` y `r num(eval_xgb$auc_pond, 2)`. Crucialmente, en ninguna métrica existe ventaja estadísticamente distinguible de cero entre XGBoost y PPO (todos los IC 95 % de la diferencia contienen el cero). Por ello se conserva el PPO como modelo principal: ofrece idéntica capacidad discriminativa sumando interpretabilidad directa e inferencia válida bajo muestreo complejo.
 
 ```{r tabla-desempeno3b}
 t_des3b <- data.frame(
@@ -2368,13 +2828,13 @@ t_des3b <- data.frame(
   `XGBoost` = c(fmt_ic(ll_xgb), fmt_ic(ac_xgb), fmt_ic(mm_xgb), fmt_ic(me_xgb),
                 paste0(num(auc_xgb_pond, 2), " [", num(ic_auc_xgb[1], 2), "; ", num(ic_auc_xgb[2], 2), "]")),
   `XGBoost − PPO [IC 95 %]` = c(fmt_dif_ic(ll_dif), fmt_dif_ic(ac_dif, " pp"), fmt_dif_ic(mm_dif), fmt_dif_ic(me_dif),
-                                paste0(num_sig(dif_auc_pond, 2), " [", num_sig(ic_auc_dif[1], 2), "; ", num_sig(ic_auc_dif[2], 2), "]")),
+                                paste0(num_sig_ic(dif_auc_pond, 0), " [", num_sig_ic(ic_auc_dif[1], 0), "; ", num_sig_ic(ic_auc_dif[2], 0), "]")),
   check.names = FALSE, stringsAsFactors = FALSE)
 tabla(t_des3b, paste0("Tabla ", tb("desempeno3b"), ". Desempeño predictivo fuera de muestra entre modelo nulo, PPO final y XGBoost sobre el ", num(pct_prueba, 2), " % de prueba independiente (IC 95 % bajo diseño y bootstrap por UPM, B = 400)."),
       alinear = c("l", "r", "r", "r", "r"), tamano = 7.5)
 ```
 
-La triangulación sustantiva mediante importancia de variables por ganancia (*feature importance: Gain*) de XGBoost (Tabla `r tb("triangulacion3b")` y Figura `r fg("xgboost")`) ratifica los hallazgos de la Etapa 3: el bloque vivienda concentra el `r num(pct_gain_viv_total, 2)` % de la ganancia predictiva global, liderado exactamente por goteras, humedad o deterioro de cimientos (puesto `r pos_goteras_xgb` global; `r num(gain_goteras, 2)` % global y `r num(gain_goteras_viv, 2)` % del bloque vivienda), tenencia de la vivienda (puesto `r pos_ten_xgb`, `r num(gain_ten, 2)` %) y pasó frío (puesto `r pos_frio_xgb`, `r num(gain_frio, 2)` %). El matiz metodológico en hacinamiento crítico (máximo EMP individual de `r num(-emp_hac_crit, 2)` pp pero posición intermedia en Gain, `r num(gain_hac, 2)` %) confirma que Gain pondera simultáneamente magnitud del salto predictivo y prevalencia poblacional, mientras el EMP mide el efecto promedio por hogar expuesto.
+La triangulación sustantiva mediante importancia de variables por ganancia (feature importance: Gain) de XGBoost (Tabla `r tb("triangulacion3b")` y Figura `r fg("xgboost")`) ratifica los hallazgos de la Etapa 3: el bloque vivienda concentra el `r num(pct_gain_viv_total, 2)` % de la ganancia predictiva global, liderado exactamente por goteras, humedad o deterioro de cimientos (puesto `r pos_goteras_xgb` global; `r num(gain_goteras, 2)` % global y `r num(gain_goteras_viv, 2)` % del bloque vivienda), tenencia de la vivienda (puesto `r pos_ten_xgb`, `r num(gain_ten, 2)` %) y pasó frío (puesto `r pos_frio_xgb`, `r num(gain_frio, 2)` %). El matiz metodológico en hacinamiento crítico (máximo EMP individual de `r num(-emp_hac_crit, 2)` pp pero posición intermedia en Gain, `r num(gain_hac, 2)` %) confirma que Gain pondera simultáneamente magnitud del salto predictivo y prevalencia poblacional, mientras el EMP mide el efecto promedio por hogar expuesto.
 
 ```{r tabla-triangulacion3b}
 t_tri3b <- data.frame(
@@ -2424,11 +2884,11 @@ legend("bottomright", legend = c("Bloque vivienda y tenencia", "Hogar, persona y
 
 ## Satisfacción observada y estandarización predictiva de las 16 regiones
 
-Para separar cuánto del posicionamiento regional se debe a las condiciones materiales de sus viviendas y barrios y cuánto a una diferencia territorial neta, se contrastan las proporciones observadas de diseño con la estandarización predictiva (*predictive standardization*) derivada del modelo PPO final (ec. 14; Arel-Bundock et al., 2024):
+Para separar cuánto del posicionamiento regional se debe a las condiciones materiales de sus viviendas y barrios y cuánto a una diferencia territorial neta, se contrastan las proporciones observadas de diseño con la estandarización predictiva (predictive standardization) derivada del modelo PPO final (ec. 14; Arel-Bundock et al., 2024):
 
 $$\tilde{P}_{r}(Y = j) = 100 \times \frac{\sum_{i=1}^{n} w_i\,\hat{P}\!\left(Y_i = j \mid \text{región}_i = r,\, \mathbf{u}_i\right)}{\sum_{i=1}^{n} w_i}, \qquad j = 1, \dots, 5 \tag{14}$$
 
-La Figura `r fg("ranking")` (con cifras completas, tamaños muestrales e índices por región en la Tabla `r tb("regiones")` del Anexo) sintetiza el ordenamiento nacional. A nivel país, `r num(p_nac_alta, 2)` % (IC 95 % [`r num(ic_nac_inf, 2)`; `r num(ic_nac_sup, 2)`]) declara satisfacción alta. En tasas observadas, Magallanes (`r num(mag_reg$cruda_alta, 2)` %) y Maule (`r num(m_reg$cruda_alta, 2)` %) lideran y son las únicas `r n_sobre_nac` regiones íntegramente sobre la banda nacional, mientras el extremo norte registra los menores niveles (`r num(ari_reg$cruda_alta, 2)` % en Arica y Parinacota; amplitud observada de `r num(mag_reg$cruda_alta - ari_reg$cruda_alta, 2)` pp). Al estandarizar por composición, la dispersión se comprime a `r num(max(tabla_reg$adj_alta) - min(tabla_reg$adj_alta), 2)` pp y las regiones del grupo superior (Aysén con `r num(ays_reg$adj_alta, 2)` %, Metropolitana con `r num(rm_reg$adj_alta, 2)` %, Maule con `r num(m_reg$adj_alta, 2)` %, Los Lagos con `r num(ll_reg$adj_alta, 2)` %, Magallanes con `r num(mag_reg$adj_alta, 2)` % y O'Higgins con `r num(oh_reg$adj_alta, 2)` %) resultan estadísticamente indistinguibles entre sí, mientras Antofagasta y Tarapacá repuntan fuertemente, confirmando que su rezago observado se asocia principalmente a composición habitacional y barrial.
+La Figura `r fg("ranking")` (con cifras completas, tamaños muestrales e índices por región en la Tabla `r tb("regiones")` del Anexo) sintetiza el ordenamiento nacional. A nivel país, `r num(p_nac_alta, 2)` % (IC 95 % [`r num(ic_nac_inf, 2)`; `r num(ic_nac_sup, 2)`]) declara satisfacción alta. En tasas observadas, Magallanes (`r num(mag_reg$cruda_alta, 2)` %) y Maule (`r num(m_reg$cruda_alta, 2)` %) lideran y son las únicas `r n_sobre_nac` regiones íntegramente sobre la banda nacional, mientras el extremo norte registra los menores niveles (`r num(ari_reg$cruda_alta, 2)` % en Arica y Parinacota; amplitud observada de `r num(mag_reg$cruda_alta - ari_reg$cruda_alta, 2)` pp). Al estandarizar por composición, la dispersión se comprime a `r num(max(tabla_reg$adj_alta) - min(tabla_reg$adj_alta), 2)` pp y las `r nrow(reg_sup_adj)` regiones sobre el promedio nacional ajustado (`r txt_grupo_sup_adj`) resultan estadísticamente indistinguibles entre sí, mientras Antofagasta y Tarapacá repuntan fuertemente, confirmando que su rezago observado se asocia principalmente a composición habitacional y barrial.
 
 ```{r f5-ranking, fig.width = 9.2, fig.height = 6.2, out.width = "86%", fig.cap = paste0("Figura ", fg("ranking"), ". Ranking de las 16 regiones de Chile en satisfacción residencial alta (Y ≥ 4) observada y ajustada por estandarización predictiva PPO, con IC 95 % de diseño y banda nacional. Fuente: Elaboración propia a partir de la EBS 2023.")}
 ord_graf <- rev(seq_len(nrow(tabla_reg)))
@@ -2458,37 +2918,53 @@ legend("bottomleft",
        pch = c(16, 16, 18, NA), lty = c(1, 1, 1, 2), lwd = c(2, 2, 1.6, 1.6), bty = "n", cex = 0.76)
 ```
 
-## Índices regionales ponderados de deficiencias habitacionales y cartografía
+## Índices regionales ponderados de deficiencias constructivas y cartografía
 
-Para responder al tercer entregable del *Data Brief* con dos criterios independientes de ponderación, se construyen dos índices regionales sobre las `r ncol(X_viv_map)` categorías deficitarias del bloque vivienda, donde $\hat{p}_{rm}$ denota la proporción ponderada de adultos de la región $r$ expuestos a la carencia $m \in \{1, \dots, 13\}$:
+Para responder al tercer entregable del Data Brief con dos criterios independientes de ponderación, se construyen dos índices regionales sobre las `r length(def_constructivas)` deficiencias constructivas de la vivienda (las mismas categorías de la matriz de priorización de la Tabla `r tb("priorizacion")`), donde $\hat{p}_{rm}$ denota la proporción ponderada de adultos de la región $r$ expuestos a la carencia $m \in \{1, \dots, 7\}$:
 
-$$I_r^{\text{PPO}} = \sum_{m=1}^{13} \hat{p}_{rm}\,\left\lvert \mathrm{EMP}_{Y \ge 4}(m) \right\rvert \quad\text{(unidad: puntos porcentuales, pp)} \tag{15}$$
-$$I_r^{\text{XGB}} = \sum_{m=1}^{13} \hat{p}_{rm}\,\tilde{g}_m, \qquad \tilde{g}_m = 100 \times \frac{\mathrm{Gain}_m}{\sum_{l=1}^{13} \mathrm{Gain}_l} \quad\text{(unidad: porcentaje, \%)} \tag{16}$$
+$$I_r^{\text{PPO}} = \sum_{m=1}^{7} \hat{p}_{rm}\,\left\lvert \mathrm{EMP}_{Y \ge 4}(m) \right\rvert \quad\text{(unidad: puntos porcentuales, pp)} \tag{15}$$
+$$I_r^{\text{XGB}} = \sum_{m=1}^{7} \hat{p}_{rm}\,\tilde{g}_m, \qquad \tilde{g}_m = 100 \times \frac{\mathrm{Gain}_m}{\sum_{l=1}^{7} \mathrm{Gain}_l} \quad\text{(unidad: porcentaje, \%)} \tag{16}$$
 
-Ambos índices ordenan a las 16 regiones de mayor (#1) a menor (#16) carga de deficiencias bajo una misma vara nacional, pero obedecen a normalizaciones distintas: $I_r^{\text{PPO}}$ conserva la unidad de puntos porcentuales de impacto marginal (sin reescalar a 100), mientras $I_r^{\text{XGB}}$ normaliza a 100 % las ganancias del bloque vivienda (donde goteras/humedad pesan `r num(gain_goteras_viv, 2)` %). Por esta razón son comparables únicamente por posición relativa y nunca por magnitud absoluta, y al ser combinaciones lineales de estimadores sin intervalo propio, diferencias menores a medio punto no deben sobreinterpretarse como brechas reales.
+La restricción a las deficiencias constructivas es deliberada: el bloque vivienda del modelo incluye además hacinamiento y tenencia, que describen la composición del hogar y su vínculo jurídico con el inmueble, no el estándar del producto construido. Incorporarlas convertiría el índice en una medida mixta, contraria al principio de que un indicador compuesto debe medir un solo constructo y declarar explícitamente su esquema de ponderación y normalización (Nardo et al., 2008), y la volvería inaccionable para una constructora. La evidencia disponible respalda esa separación: la tenencia opera como determinante propio de la satisfacción residencial, distinto de la calidad física de la vivienda (Diaz-Serrano, 2009; MacIsaac, 2024), y la medición oficial del déficit habitacional chileno distingue el componente cuantitativo del cualitativo (Ministerio de Vivienda y Urbanismo, s. f.). Para hacer visible esa diferencia se reporta también un índice ampliado $I_r^{\text{amp}}$, idéntico a la ecuación (15) pero extendido a las `r ncol(X_viv_map)` categorías del bloque vivienda, junto a la fracción de su valor que aportan los componentes no constructivos (Tabla `r tb("ampliado")` del Anexo). El índice ampliado debe leerse, además, con la cautela que impone el peso de hacinamiento crítico: ese ponderador descansa en `r ent(n_hac_crit)` casos completos y en la única celda vacía del modelo (Tabla `r tb("emp")`), fragilidad que el índice principal no arrastra.
 
-La Figura `r fg("mapasat")` despliega la satisfacción observada sobre la cartografía continental, y las Figuras `r fg("mapappo")` y `r fg("mapaxgb")` comparan ambos índices regionales. Bajo pesos PPO, la mayor carga se concentra en el Norte Grande (`r nom_es_map[ord_ppo_top[1]]` con `r num(idx_ppo_map[ord_ppo_top[1]], 2)` pp, `r nom_es_map[ord_ppo_top[2]]` con `r num(idx_ppo_map[ord_ppo_top[2]], 2)` pp y `r nom_es_map[ord_ppo_top[3]]` con `r num(idx_ppo_map[ord_ppo_top[3]], 2)` pp), con una fuerte correlación inversa frente a la satisfacción alta observada ($r = `r num(r_ppo_sat, 2)`$), mientras el Maule registra la menor carga del país (`r num(idx_ppo_map["Maule"], 2)` pp, puesto `r pos_ppo_map[regs_map == "Maule"]`/16). Al ponderar por ganancia XGBoost, la correlación de rangos de Spearman es $\rho = `r num(rho_ppo_xgb, 2)`$: se preserva la estructura por tramos pero cobran mayor protagonismo regiones húmedas y frías del sur como `r nom_es_map[ord_xgb_top[1]]` (`r num(idx_xgb_map[ord_xgb_top[1]], 2)` %), `r nom_es_map[ord_xgb_top[2]]` (`r num(idx_xgb_map[ord_xgb_top[2]], 2)` %) y Biobío (`r num(idx_xgb_map["Biobio"], 2)` %), ubicando al Maule en el puesto `r pos_xgb_map[regs_map == "Maule"]`/16 (`r num(idx_xgb_map["Maule"], 2)` %) (con desplazamientos intermedios de hasta `r max(abs(pos_ppo_map - pos_xgb_map))` puestos en `r nom_es_map[which.max(abs(pos_ppo_map - pos_xgb_map))]`).
+Ambos índices principales evalúan a las 16 regiones bajo una misma vara nacional, pero expresan magnitudes con significado distinto que conviene precisar antes de leer la cartografía. En $I_r^{\text{PPO}}$ (ec. 15), cada sumando multiplica la proporción regional de adultos expuestos a una patología por la merma media nacional de satisfacción alta asociada a ella, de modo que el total mide la merma bruta acumulada por adulto frente a un parque hipotético libre de las siete carencias ($0{,}00\text{ pp}$). Así, los `r num(idx_ppo_map["Maule"], 2)` pp de la Región del Maule indican una presión constructiva lineal equivalente a `r num(idx_ppo_map["Maule"], 2)` puntos porcentuales por adulto, de los cuales `r num(ap_maule_got_ppo, 2)` pp provienen solo de goteras o humedad (`r num(prev_maule_def["vv1_aSi"], 2)` % × `r num(pesos_ppo_def["vv1_aSi"], 2)` pp) y `r num(ap_maule_fri_ppo, 2)` pp de haber pasado frío (`r num(prev_maule_def["vv2Si"], 2)` % × `r num(pesos_ppo_def["vv2Si"], 2)` pp), concentrando entre ambos el `r num(pct_maule_2p_ppo, 1)` % del índice regional (`r num(ap_maule_2p_ppo, 2)` pp). Como el modelo PPO es aditivo en la escala logit y varias fallas suelen coexistir en una misma vivienda, dicha cifra cuantifica intensidad comparativa de carga constructiva y no un aumento mecánico de `r num(idx_ppo_map["Maule"], 2)` pp si se suprimieran las siete carencias a la vez.
 
-```{r f6-mapasat, fig.width = 9.0, fig.height = 8.4, out.width = "64%", fig.cap = paste0("Figura ", fg("mapasat"), ". Mapa coroplético de la satisfacción residencial alta observada (Y ≥ 4, %) y posición en el ranking nacional de las 16 regiones de Chile. Fuente: Elaboración propia a partir de la EBS 2023.")}
+Por su parte, en $I_r^{\text{XGB}}$ (ec. 16), los pesos $\tilde{g}_m$ reescalan a 100 % la ganancia predictiva de las `r length(def_constructivas)` deficiencias constructivas (donde goteras o humedad concentran el `r num(gain_goteras_def, 2)` % y haber pasado frío el `r num(gain_frio_def, 2)` %) y se ponderan por las prevalencias regionales $\hat{p}_{rm} \in [0, 1]$. El indicador queda así acotado entre 0 % (ningún residente expuesto a las siete carencias) y 100 % (toda la población regional afectada simultáneamente por las siete): el `r num(idx_xgb_map["Maule"], 2)` % del Maule significa que un adulto promedio de la región enfrenta casi un tercio del peso predictivo constructivo máximo posible (dentro de un rango nacional de `r num(min(idx_xgb_map), 2)` % a `r num(max(idx_xgb_map), 2)` %). En consecuencia, `r num(idx_ppo_map["Maule"], 2)` pp y `r num(idx_xgb_map["Maule"], 2)` % no miden la misma unidad ni admiten resta directa entre sí. Además, al ser combinaciones lineales de estimadores muestrales sin intervalo de confianza conjunto, varias regiones contiguas quedan separadas por centésimas de punto (por ejemplo, Tarapacá y Valparaíso difieren en `r num(abs(idx_ppo_map["Tarapaca"] - idx_ppo_map["Valparaiso"]), 2)` pp en $I_r^{\text{PPO}}$), razón por la cual ambos índices se clasifican e interpretan por terciles de carga (alta, media y baja) en los mapas y en la Tabla `r tb("regiones")` del Anexo.
+
+Como línea base descriptiva antes de aislar la carga constructiva, la Figura `r fg("mapasat")` despliega la satisfacción alta observada sobre el territorio continental agrupada en cuartiles muestrales (cuyos intervalos de confianza de diseño se detallan en la Tabla `r tb("regiones")` del Anexo). El mapa revela una geografía marcadamente segmentada en tres bloques: las cuatro regiones del extremo norte (Arica y Parinacota a Atacama) conforman un macrobloque continuo en el cuartil inferior (`r num(min_norte_sat, 2)` % en Arica y Parinacota a `r num(max_norte_sat, 2)` % en Atacama), mientras que entre Ñuble y Los Ríos se configura un segundo corredor continuo de satisfacción media-baja en el segundo cuartil (`r num(min_csur_sat, 2)` % a `r num(max_csur_sat, 2)` %). En contraste, la Región del Maule (`r num(m_reg$cruda_alta, 2)` %, puesto 2 nacional, cuarto cuartil) emerge como un enclave de alta satisfacción observada inmediatamente al norte de Ñuble, con un salto fronterizo de +`r num(salto_maule_nuble, 2)` pp respecto de su vecino sur, acompañada en el cuartil superior por el extremo austral (Magallanes con `r num(mag_reg$cruda_alta, 2)` % y Aysén con `r num(ays_reg$cruda_alta, 2)` %) y Coquimbo (`r num(mapa_cont_sf$cruda_alta[mapa_cont_sf$region == "Coquimbo"], 2)` %).
+
+```{r f6-mapasat, fig.width = 9.0, fig.height = 8.4, out.width = "64%", fig.pos = "!htbp", fig.cap = paste0("Figura ", fg("mapasat"), ". Mapa coroplético de la satisfacción residencial alta observada (Y ≥ 4, %) y posición en el ranking nacional de las 16 regiones de Chile. Fuente: Elaboración propia a partir de la EBS 2023.")}
 etiq_sat_map <- paste0(mapa_cont_sf$nom_es, " (#", mapa_cont_sf$pos_sat, "): ", num(mapa_cont_sf$cruda_alta, 2), " %")
 graficar_mapa_chile(valores = mapa_cont_sf$cruda_alta, paleta = pal_sat,
                     titulo = "Satisfacción residencial alta observada (Y ≥ 4, %) por región",
                     titulo_leyenda = "Satisfacción alta (%)", etiquetas_txt = etiq_sat_map, sufijo_ley = " %")
 ```
 
-```{r f7-mapappo, fig.width = 9.0, fig.height = 8.4, out.width = "62%", fig.cap = paste0("Figura ", fg("mapappo"), ". Mapa coroplético del índice regional de deficiencias habitacionales ponderado por el modelo PPO (ec. 15, en pp; puesto 1 = mayor carga). Fuente: Elaboración propia a partir de la EBS 2023.")}
-etiq_ppo_map <- paste0(mapa_cont_sf$nom_es, " (#", pos_ppo_map, "): ", num(idx_ppo_map, 2), " pp")
-graficar_mapa_chile(valores = idx_ppo_map, paleta = pal_def,
-                    titulo = "Índice regional de deficiencias habitacionales (Pesos PPO, pp)",
-                    titulo_leyenda = "Carga acumulada (pp)", etiquetas_txt = etiq_ppo_map, sufijo_ley = " pp")
+`r if (knitr::is_latex_output()) "\\FloatBarrier"`
+
+Por su parte, la Figura `r fg("mapappo")` muestra que las deficiencias físicas de la edificación siguen un patrón hidroclimático distinto del mapa de satisfacción observada, lo que explica su débil correlación lineal ($r = `r num(r_ppo_sat, 2)`$). El tercio de carga alta configura un corredor centro-sur y sur ininterrumpido en las `r n_alta_ppo` regiones comprendidas entre Ñuble y Los Lagos (`r num(min_alta_ppo, 2)` a `r num(max_alta_ppo, 2)` pp, lideradas por `r nom_es_map[ord_ppo_top[1]]` con `r num(idx_ppo_map[ord_ppo_top[1]], 2)` pp, `r nom_es_map[ord_ppo_top[2]]` con `r num(idx_ppo_map[ord_ppo_top[2]], 2)` pp y `r nom_es_map[ord_ppo_top[3]]` con `r num(idx_ppo_map[ord_ppo_top[3]], 2)` pp), donde la pluviosidad invernal intensifica las filtraciones y el frío interior. En los extremos geográficos operan dos desacoples relevantes: las cuatro regiones del norte exhiben carga constructiva baja o media (`r num(min_norte_ppo, 2)` a `r num(max_norte_ppo, 2)` pp) pese a registrar la menor satisfacción del país en la Figura `r fg("mapasat")`, mientras que Aysén (`r num(idx_ppo_map["Aysen"], 2)` pp) y Magallanes (`r num(idx_ppo_map["Magallanes"], 2)` pp) descienden a carga baja pese a su rigor climático, resultado coherente con estándares superiores de acondicionamiento térmico y calefacción austral. Para Constructora Independencia, el dato territorial decisivo es que el Maule se ubica en el `r tramo_maule_def` (`r num(idx_ppo_map["Maule"], 2)` pp) formando junto con O'Higgins (`r num(idx_ppo_map["O'Higgins"], 2)` pp) la franja de transición inmediata al corredor crítico del sur, a solo `r num(dist_maule_alta_ppo, 2)` pp del umbral de carga alta (`r num(cortes_terc_ppo[3], 2)` pp), impulsado por una prevalencia de goteras o humedad (`r num(prev_maule_def["vv1_aSi"], 2)` %) que supera el promedio nacional (`r num(prev_nac_def["vv1_aSi"], 2)` %).
+
+```{r f7-mapappo, fig.width = 9.0, fig.height = 8.4, out.width = "62%", fig.pos = "!htbp", fig.cap = paste0("Figura ", fg("mapappo"), ". Mapa coroplético del índice regional de deficiencias constructivas (7 categorías) ponderado por el modelo PPO (ec. 15, en pp) clasificado por terciles de carga (alta, media y baja). Fuente: Elaboración propia a partir de la EBS 2023.")}
+etiq_ppo_map <- paste0(mapa_cont_sf$nom_es, " (", terc_ppo_map, "): ", num(idx_ppo_map, 2), " pp")
+graficar_mapa_terciles(valores = idx_ppo_map, paleta = pal_def_terc,
+                       titulo = "Índice regional de deficiencias constructivas por terciles (Pesos PPO, pp)",
+                       titulo_leyenda = "Tramo de carga (pp)", etiquetas_txt = etiq_ppo_map, sufijo_ley = " pp")
 ```
 
-```{r f8-mapaxgb, fig.width = 9.0, fig.height = 8.4, out.width = "62%", fig.cap = paste0("Figura ", fg("mapaxgb"), ". Mapa coroplético del índice regional de deficiencias habitacionales ponderado por ganancia de XGBoost (ec. 16, en %; puesto 1 = mayor carga). Fuente: Elaboración propia a partir de la EBS 2023.")}
-etiq_xgb_map <- paste0(mapa_cont_sf$nom_es, " (#", pos_xgb_map, "): ", num(idx_xgb_map, 2), " %")
-graficar_mapa_chile(valores = idx_xgb_map, paleta = pal_def,
-                    titulo = "Índice regional de deficiencias habitacionales (Pesos XGBoost, %)",
-                    titulo_leyenda = "Índice ponderado (%)", etiquetas_txt = etiq_xgb_map, sufijo_ley = " %")
+`r if (knitr::is_latex_output()) "\\FloatBarrier"`
+
+A su vez, la Figura `r fg("mapaxgb")` confirma que la geografía del riesgo constructivo no depende del supuesto funcional del modelo ordinal ($\rho = `r num(rho_ppo_xgb, 2)`$): `r n_coinc_terc_ppoxgb` de las 16 regiones permanecen en el mismo tercil y el corredor de carga alta vuelve a coincidir de manera exacta en las `r n_alta_coinc_ppoxgb` regiones entre Ñuble y Los Lagos (`r num(min_alta_xgb, 2)` % a `r num(max_alta_xgb, 2)` %, encabezadas por `r nom_es_map[ord_xgb_top[1]]` con `r num(idx_xgb_map[ord_xgb_top[1]], 2)` %, `r nom_es_map[ord_xgb_top[2]]` con `r num(idx_xgb_map[ord_xgb_top[2]], 2)` % y `r nom_es_map[ord_xgb_top[3]]` con `r num(idx_xgb_map[ord_xgb_top[3]], 2)` %). Los únicos `r n_cambio_terc` cambios de tramo ocurren en regiones situadas cerca de los cortes: Atacama pasa de carga media a baja (`r num(idx_xgb_map["Atacama"], 2)` %) y Aysén de baja a media (`r num(idx_xgb_map["Aysen"], 2)` %), porque la ganancia predictiva concentra casi la mitad del peso constructivo en goteras y humedad (`r num(gain_goteras_def, 2)` %, y `r num(gain_goteras_def + gain_frio_def, 2)` % al sumar frío), penalizando relativamente más la pluviosidad austral que la aridez del norte. Bajo esta segunda métrica, el Maule ratifica su ubicación en el `r tramo_maule_xgb` (`r num(idx_xgb_map["Maule"], 2)` %), nuevamente en la frontera inmediata del tramo superior (a `r num(dist_maule_alta_xgb, 2)` puntos porcentuales del corte de `r num(cortes_terc_xgb[3], 2)` %).
+
+```{r f8-mapaxgb, fig.width = 9.0, fig.height = 8.4, out.width = "62%", fig.pos = "!htbp", fig.cap = paste0("Figura ", fg("mapaxgb"), ". Mapa coroplético del índice regional de deficiencias constructivas (7 categorías) ponderado por ganancia de XGBoost (ec. 16, en %) clasificado por terciles de carga (alta, media y baja). Fuente: Elaboración propia a partir de la EBS 2023.")}
+etiq_xgb_map <- paste0(mapa_cont_sf$nom_es, " (", terc_xgb_map, "): ", num(idx_xgb_map, 2), " %")
+graficar_mapa_terciles(valores = idx_xgb_map, paleta = pal_def_terc,
+                       titulo = "Índice regional de deficiencias constructivas por terciles (Pesos XGBoost, %)",
+                       titulo_leyenda = "Tramo de carga (%)", etiquetas_txt = etiq_xgb_map, sufijo_ley = " %")
 ```
+
+`r if (knitr::is_latex_output()) "\\FloatBarrier"`
+
+Finalmente, el contraste entre los mapas constructivos (Figuras `r fg("mapappo")` y `r fg("mapaxgb")`) y el índice ampliado de `r ncol(X_viv_map)` categorías (Tabla `r tb("ampliado")` del Anexo; $\rho = `r num(rho_def_amp, 2)`$ frente a $I_r^{\text{PPO}}$) cierra la lectura territorial. Al sumar hacinamiento y tenencia, las regiones del Norte Grande y la Metropolitana pasan a encabezar la carga ampliada porque entre el `r num(min_pct_noc_nrm, 1)` % y el `r num(max_pct_noc_nrm, 1)` % de su índice proviene de factores no constructivos (arriendo y déficit cuantitativo), lo que explica su rezago en la Figura `r fg("mapasat")`. En sentido inverso, el Maule desciende desde carga media hasta el `r tramo_maule_amp` con el menor valor puntual del país (`r num(idx_ppo_amp["Maule"], 2)` pp) únicamente porque su componente no constructivo pertenece al `r tramo_maule_noc` (`r num(aporte_noconstr["Maule"], 2)` pp, equivalente al `r num(pct_noconstr["Maule"], 1)` % de su índice ampliado). En suma, la posición favorable del Maule en satisfacción observada responde a la tenencia y composición de sus hogares y no a un parque regional exento de patologías higrotérmicas, conclusión que el apartado siguiente somete a contraste formal frente al resto del país.
 
 ## Diagnóstico estadístico de la Región del Maule y síntesis de sensibilidad
 
@@ -2498,7 +2974,7 @@ $$t = \frac{\hat{p}_A - \hat{p}_B}{\sqrt{\widehat{\mathrm{Var}}_{\text{diseño}}
 
 La Tabla `r tb("maule")` y la Figura `r fg("maule")` demuestran dos hechos clave para la gerencia regional:
 
-1. Brecha observada atribuible a composición: la ventaja cruda del Maule (`r num(m_reg$cruda_alta, 2)` % vs. `r num(100 * m_vs_resto_alta["Resto del país", "alta_sat"], 2)` %) equivale a `r num_sig(dif_m_alta, 2)` pp (EE = `r num(ee_m_alta, 2)` pp; IC 95 % [`r num_sig(ic_m_inf, 2)`; `r num_sig(ic_m_sup, 2)`]; $t = `r num(t_m_alta, 2)`$, $p `r formato_p_txt(p_m_alta)`$), pero no se extiende al peldaño de *Totalmente satisfecho* (`r num(m_reg$cruda_tot, 2)` % vs. `r num(100 * m_vs_resto_tot["Resto del país", "tot_sat"], 2)` %; $p `r formato_p_txt(p_m_tot)`$).
+1. Brecha observada atribuible a composición: la ventaja cruda del Maule (`r num(m_reg$cruda_alta, 2)` % vs. `r num(100 * m_vs_resto_alta["Resto del país", "alta_sat"], 2)` %) equivale a `r num_sig(dif_m_alta, 2)` pp (EE = `r num(ee_m_alta, 2)` pp; IC 95 % [`r num_sig(ic_m_inf, 2)`; `r num_sig(ic_m_sup, 2)`]; $t = `r num(t_m_alta, 2)`$, $p `r formato_p_txt(p_m_alta)`$), pero no se extiende al peldaño de «Totalmente satisfecho» (`r num(m_reg$cruda_tot, 2)` % vs. `r num(100 * m_vs_resto_tot["Resto del país", "tot_sat"], 2)` %; $p `r formato_p_txt(p_m_tot)`$).
 2. Brecha ajustada incierta y oportunidad en humedad: al igualar vivienda, hogar y barrio, el Maule registra `r num(m_reg$adj_alta, 2)` % frente a `r num(adj_resto_alta, 2)` % en el resto de Chile: una brecha ajustada de solo `r num_sig(brecha_adj_alta, 2)` pp (IC 95 % [`r num_sig(brecha_adj_inf, 2)`; `r num_sig(brecha_adj_sup, 2)`]; EE = `r num(brecha_adj_ee, 2)` pp con $B = 2.000$), estadísticamente indistinguible de cero (y $\mathrm{OR}_{\text{Maule vs. RM}} = `r num(or_de("regionMaule"), 2)`$, $p `r formato_p_txt(p_f[match("regionMaule", etiquetas)])`$). Su alta satisfacción observada se explica por mayor propiedad (`r num(comp_maule["propia"], 2)` % vs. `r num(comp_resto["propia"], 2)` %) y mejor evaluación ambiental comunal (`r num(comp_maule["barrio"], 2)` % vs. `r num(comp_resto["barrio"], 2)` %), pese a que el `r num(comp_maule["filtra"], 2)` % de los adultos del Maule reporta goteras, humedad o deterioro de cimientos (superior al `r num(comp_resto["filtra"], 2)` % del resto del país).
 
 ```{r tabla-maule}
@@ -2551,7 +3027,12 @@ legend("topright", legend = c("Observada (cruda)", "Ajustada PPO (IC 95 %)"),
        fill = c("#0D4A3A", "#7FB3A4"), border = "grey30", bty = "n", cex = 0.76)
 ```
 
-Síntesis de los cuatro ejes de sensibilidad. Para asegurar que las recomendaciones gerenciales no dependen de una decisión metodológica frágil, los resultados se contrastaron en cuatro dimensiones: (1) casos completos vs. todos los disponibles: discrepancia máxima de `r num(max(abs(dif_predictores)), 2)` pp en predictores y `r num(max(abs(dif_respuesta)), 2)` pp en satisfacción (Tabla `r tb("sensibilidad")`); (2) modelo proporcional vs. PPO y efecto de restricción por admisibilidad: el PPO mejora significativamente el ajuste ($p `r formato_p_txt(p_ppo_f)`$; Tabla `r tb("ajustefinal")`) y las cinco variables retenidas proporcionales por admisibilidad se interpretan como efectos promedio validados contra cortes binarios (Tabla `r tb("cortesdiseno")` del Anexo), mientras el recorte del 1 % superior de factores de expansión preserva $r = `r num(cor_pesos_ext, 2)`$; (3) homogeneidad territorial (supuesto T1; Tabla `r tb("interacciones")` del Anexo): no se rechaza homogeneidad en los contrastes macrozonales (`Macrozona × goteras`, $p `r formato_p_txt(as.numeric(w_int_got$p))`$; `Macrozona × frío`, $p `r formato_p_txt(as.numeric(w_int_fri$p))`$) ni en los contrastes específicos del Maule (`Maule × goteras`, $p `r formato_p_txt(as.numeric(w_mau_got$p))`$; `Maule × frío`, $p `r formato_p_txt(as.numeric(w_mau_fri$p))`$; conjunto `Maule × (goteras, frío, arriendo)`, $p `r formato_p_txt(as.numeric(w_mau_all$p))`$), observándose solo una diferencia marginal aislada en `Maule × arriendo` ($p `r formato_p_txt(as.numeric(w_mau_arr$p))`$); y (4) sensibilidad del ranking regional a los ponderadores: la correlación $\rho = `r num(rho_ppo_xgb, 2)`$ entre el índice PPO y el índice XGBoost confirma estabilidad por tramos, advirtiendo que puestos intermedios muy próximos son sensibles al esquema de pesos elegido.
+Para asegurar que las recomendaciones gerenciales no dependen de una decisión metodológica frágil, la sensibilidad de los resultados se contrastó en cuatro dimensiones:
+
+1. Casos completos vs. todos los disponibles: discrepancia máxima de `r num(max(abs(dif_predictores)), 2)` pp en predictores y `r num(max(abs(dif_respuesta)), 2)` pp en satisfacción (Tabla `r tb("sensibilidad")`).
+2. Modelo proporcional vs. PPO y efecto de restricción por admisibilidad: el PPO mejora significativamente el ajuste ($p `r formato_p_txt(p_ppo_f)`$; Tabla `r tb("ajustefinal")`) y las `r length(descartadas)` variables retenidas proporcionales por admisibilidad se interpretan como efectos promedio validados contra cortes binarios (Tabla `r tb("cortesdiseno")` del Anexo), mientras el recorte del 1 % superior de factores de expansión preserva $r = `r num(cor_pesos_ext, 2)`$.
+3. Homogeneidad territorial (supuesto T1; Tabla `r tb("interacciones")` del Anexo): el supuesto no se refuta al 5 % en los contrastes macrozonales (`Macrozona × goteras`, $p `r formato_p_txt(as.numeric(w_int_got$p))`$; `Macrozona × frío`, $p `r formato_p_txt(as.numeric(w_int_fri$p))`$) ni en las deficiencias constructivas del Maule (`Maule × goteras`, $p `r formato_p_txt(as.numeric(w_mau_got$p))`$; `Maule × frío`, $p `r formato_p_txt(as.numeric(w_mau_fri$p))`$). En cambio, el contraste conjunto `Maule × (goteras, frío, arriendo)` no se rechaza al 5 % con evidencia marginal ($p `r formato_p_txt(as.numeric(w_mau_all$p))`$), explicada por la diferencia individual en `Maule × arriendo` ($p `r formato_p_txt(as.numeric(w_mau_arr$p))`$).
+4. Estabilidad de los tramos regionales ante el esquema de ponderación: la correlación $\rho = `r num(rho_ppo_xgb, 2)`$ entre $I_r^{\text{PPO}}$ e $I_r^{\text{XGB}}$ y la coincidencia de tercil en `r n_coinc_terc_ppoxgb` de las 16 regiones (`r n_alta_coinc_ppoxgb`/`r n_alta_ppo` en el tercio de carga alta) respaldan reportar tramos de carga en lugar de puestos individuales separados por centésimas.
 
 # Solución aplicada, recomendaciones gerenciales y conclusiones
 
@@ -2559,23 +3040,25 @@ Síntesis de los cuatro ejes de sensibilidad. Para asegurar que las recomendacio
 
 El estudio se operacionaliza para Constructora e Inmobiliaria Independencia mediante dos componentes integrados y auditables en el presente informe y sus códigos fuente:
 
-1. Sistema dual de índices regionales de carga habitacional ($I_r^{\text{PPO}}$ e $I_r^{\text{XGB}}$): definidos formalmente en las ecuaciones (15) y (16) y desplegados en las Figuras `r fg("mapappo")` y `r fg("mapaxgb")` (detalle numérico en Tabla `r tb("regiones")` del Anexo). Su valor gerencial radica en monitorear periódicamente la posición relativa del Maule y de eventuales regiones de expansión combinando prevalencia territorial y peso empírico en satisfacción, distinguiendo las brechas netas de la vivienda frente a diferencias composicionales del parque regional.
+1. Sistema dual de índices regionales de deficiencias constructivas ($I_r^{\text{PPO}}$ e $I_r^{\text{XGB}}$), acompañado del índice ampliado que aísla el aporte de hacinamiento y tenencia: definidos formalmente en las ecuaciones (15) y (16) y desplegados en las Figuras `r fg("mapappo")` y `r fg("mapaxgb")` (detalle numérico en Tabla `r tb("regiones")` del Anexo). Su valor gerencial radica en monitorear periódicamente la posición relativa del Maule y de eventuales regiones de expansión combinando prevalencia territorial y peso empírico en satisfacción, distinguiendo las brechas netas de la vivienda frente a diferencias composicionales del parque regional.
 2. Flujo maestro reproducible en R Markdown y protocolo de actualización (`Informe_Bienestar_Vivienda.Rmd`): todo el procesamiento de datos, los modelos ordinales bajo diseño muestral complejo, la validación fuera de muestra con XGBoost, la cartografía nacional y las tablas gerenciales se ejecutan en un único flujo auditable con rutas relativas y semilla fija (`set.seed(2023)`; detalle en el Anexo C). Ante una nueva ola de la EBS con empalme Casen vigente, basta reemplazar el archivo `.dta` de entrada, fijar `usar_cache_base <- FALSE` y `usar_cache <- FALSE` y recompilar para actualizar automáticamente modelos, índices, mapas y matriz de priorización.
 
 ## Matriz de priorización gerencial y hoja de ruta DS19/DS49
 
-Para traducir los resultados del modelo en una regla operativa directa para diseño y posventa en el Maule (adaptando la matriz comprometida en el *Data Brief*), la Tabla `r tb("priorizacion")` cruza dinámicamente el impacto nacional neto ($\mathrm{EMP}_{Y \ge 4}$ e IC 95 %) con la prevalencia ponderada en la Región del Maule, aplicando dos umbrales explícitos y auditables:
+Para traducir los resultados del modelo en una regla operativa directa para diseño y posventa en el Maule (adaptando la matriz comprometida en el Data Brief), la Tabla `r tb("priorizacion")` cruza dinámicamente el impacto nacional neto ($\mathrm{EMP}_{Y \ge 4}$ e IC 95 %) con la prevalencia ponderada en la Región del Maule. Ambos puntos de corte se adoptan explícitamente como convenciones operativas de gestión para ordenar la revisión técnica, y no como fronteras estadísticas intrínsecas, definiéndose del siguiente modo:
 
-- Umbral de impacto estadístico y práctico: se clasifica como *impacto alto* toda deficiencia con IC 95 % excluyendo cero y $\lvert \mathrm{EMP}_{Y \ge 4} \rvert \ge `r num(umbral_emp_alto, 2)`$ pp; como *impacto moderado* las significativas con $\lvert \mathrm{EMP}_{Y \ge 4} \rvert < `r num(umbral_emp_alto, 2)`$ pp; y como *seguimiento* aquellas cuyo IC 95 % cruza cero.
-- Umbral de exposición regional en el Maule: corte en la mediana regional de prevalencia de las siete deficiencias constructivas (`r num(med_prev_maule, 2)` %), distinguiendo carencias masivas ($\ge `r num(med_prev_maule, 2)`$ %) de carencias focalizadas ($< `r num(med_prev_maule, 2)`$ %).
+- Convención operativa de magnitud de impacto: se agrupa como «impacto alto» toda deficiencia con IC 95 % excluyendo cero y $\lvert \mathrm{EMP}_{Y \ge 4} \rvert \ge `r num(umbral_emp_alto, 2)`$ pp, como «impacto moderado» las significativas con $\lvert \mathrm{EMP}_{Y \ge 4} \rvert < `r num(umbral_emp_alto, 2)`$ pp y como «seguimiento» aquellas cuyo IC 95 % cruza cero. Este corte administrativo separa escasez o falta de ventilación (`r num(emp_def_val[def_vars_orig == "vv1_c"], 2)` pp; IC 95 % `r ic_vent_txt`) de carencia en estado de conservación (`r num(emp_def_val[def_vars_orig == "hh_d_estado_casen"], 2)` pp; IC 95 % `r ic_cons_txt`), cuyos intervalos de confianza se solapan ampliamente; por tanto, la frontera entre Prioridad 1B y Prioridad 2 es convencional y no refleja una diferencia estadísticamente distinguible entre ambas.
+- Convención operativa de exposición en el Maule: corte en la mediana regional de prevalencia de las `r length(def_constructivas)` deficiencias constructivas (`r num(med_prev_maule, 2)` %), distinguiendo carencias masivas ($\ge `r num(med_prev_maule, 2)`$ %) de carencias focalizadas ($< `r num(med_prev_maule, 2)`$ %). Dado que `r tolower(var_mediana_maule)` coincide exactamente con dicha mediana muestral (`r num(prev_maule_def["vv2Si"], 2)` %), aplicar una desigualdad estricta ($> `r num(med_prev_maule, 2)`$ %) o desplazar marginalmente el corte al alza la reclasificaría desde Prioridad 1A hacia Prioridad 1B, manteniéndola igualmente en el primer escalón de prioridad por su impacto nacional (`r num(emp_def_val[def_vars_orig == "vv2"], 2)` pp).
 
 ```{r tabla-priorizacion}
 tabla(tabla_priorizacion_df,
-      paste0("Tabla ", tb("priorizacion"), ". Matriz de priorización gerencial para Constructora Independencia: cruce de EMP nacional (Y ≥ 4) y prevalencia ponderada en el Maule (umbrales: magnitud de EMP ≥ 5,00 pp significativo y mediana regional = ", num(med_prev_maule, 2), " %)."),
+      paste0("Tabla ", tb("priorizacion"), ". Matriz de priorización gerencial para Constructora Independencia: cruce de EMP nacional (Y ≥ 4) y prevalencia ponderada en el Maule (convenciones operativas: magnitud de EMP ≥ ", num(umbral_emp_alto, 2), " pp significativo y mediana regional = ", num(med_prev_maule, 2), " %)."),
       alinear = c("l", "r", "r", "r", "l", "l"),
-      nota = "Elaboración propia a partir de la EBS 2023. Las brechas representan asociaciones transversales; la inversión requiere cruce con costos internos y posventa.",
+      nota = paste0("Elaboración propia a partir de la EBS 2023. Los cortes de ", num(umbral_emp_alto, 2), " pp y mediana regional (", num(med_prev_maule, 2), " %) son convenciones de gestión cuya sensibilidad se reporta en la Tabla ", tb("sensprio"), " del Anexo. Las brechas representan asociaciones transversales; la inversión requiere cruce con costos internos y posventa."),
       anchos = list("1" = "2.7cm", "2" = "2.4cm", "3" = "1.7cm", "4" = "1.7cm", "5" = "2.6cm", "6" = "3.0cm"), tamano = 7.2)
 ```
+
+El análisis de sensibilidad de la Tabla `r tb("sensprio")` del Anexo confirma que el núcleo del ordenamiento es robusto frente a estas convenciones. Elevar el umbral de impacto a 6,00 pp produce `r n_cambios_c6` cambios en las `r length(def_constructivas)` categorías, mientras que reducirlo a 4,00 pp modifica únicamente `r n_cambios_c4` deficiencia: `r tolower(var_cambia_c4)` (`r num(emp_def_val[def_vars_orig == "hh_d_estado_casen"], 2)` pp) asciende de Prioridad 2 a Prioridad 1B, reflejando el solapamiento de su intervalo con ventilación; a su vez, exigir prevalencia estrictamente mayor a la mediana solo mueve `r tolower(var_mediana_maule)` de Prioridad 1A a 1B sin alterar el resto de la tabla.
 
 Los efectos marginales promedio (Tabla `r tb("emp")`) respaldan el ordenamiento de la Tabla `r tb("priorizacion")`: las goteras, la humedad o el deterioro de cimientos se asocian con `r num(emp_goteras, 2)` pp menos de satisfacción alta, de los cuales `r num(abs(M_emp[clave_emp == "vv1_aSi", 5]), 2)` pp corresponden a la categoría «totalmente satisfecho», seguidas por haber pasado frío (`r num(emp_frio, 2)` pp menos) y la escasez o falta de ventilación (`r num(emp_ventil, 2)` pp menos). Dado que el estudio no dispone de costos unitarios de obra ni de registros de vivienda nueva (supuesto T4), se propone la siguiente hoja de ruta de validación interna para proyectos DS19 y DS49:
 
@@ -2585,20 +3068,33 @@ Los efectos marginales promedio (Tabla `r tb("emp")`) respaldan el ordenamiento 
 
 ## Limitaciones, propuestas de mejoras futuras e implicancias éticas y sociales
 
-Limitaciones metodológicas honestas. Siete resguardos acotan el alcance de las conclusiones: (1) validez externa (T4): la EBS 2023 representa a todo el parque habitacional existente y no exclusivamente a vivienda nueva de Constructora Independencia; (2) posible movilidad residencial entre Casen 2022 y EBS 2023: la base no registra cambios de domicilio en el lapso de 7–13 meses entre ambas entrevistas; (3) poder explicativo individual acotado y sesgo de método común (*common method bias*): el pseudo-$R^2$ (`r num(r2_mcf[4], 2)`) y la exactitud fuera de muestra (`r num(eval_ppo$acc, 2)` % vs. `r num(ac_nul["mu"], 2)` % del nulo) reflejan factores omitidos relevantes (superficie útil, antigüedad, tipología constructiva, dividendo/arriendo) y el autorreporte simultáneo de deficiencias y satisfacción; (4) restricciones de admisibilidad PPO y celda vacía: cinco variables permanecieron proporcionales por admisibilidad (especialmente ambiente comunal) y hacinamiento por celda vacía estructural; (5) casos completos y MNAR: aunque los contrastes condicionales ($p `r formato_p_txt(as.numeric(wald_y_cond$p))`$) y de sensibilidad ($\le `r num(max(abs(dif_predictores)), 2)`$ pp) respaldan casos completos, la no respuesta en seguridad nocturna se concentra en mayores de 80 años (`r num(pct_miss_h2c_mayor, 2)` %) y un componente MNAR nunca es completamente descartable; (6) diagnósticos auxiliares sin ponderar y condicionamiento de EMP: GVIF y AIC/BIC se calculan sin ponderar y la simulación de EMP condiciona en las covariables observadas; y (7) carácter transversal y multiplicidad: al evaluar múltiples contrastes en una medición única, todas las estimaciones expresan asociaciones condicionales entre personas y viviendas con distintas características y no cambios antes-después de intervenir una vivienda.
+En cuanto a las limitaciones metodológicas del estudio, siete resguardos acotan el alcance de las conclusiones:
 
-Propuestas de mejoras futuras. Para avanzar desde inteligencia poblacional hacia decisiones óptimas de inversión, se proponen cuatro líneas: (a) cruzar reclamos de posventa por tipología con costos unitarios de mejora constructiva; (b) implementar seguimiento longitudinal (entrega, 12 y 24 meses) en viviendas DS19/DS49 para medir cambios efectivos antes y después de mejoras técnicas; (c) incorporar covariables estructurales ausentes en EBS 2023 (superficie, antigüedad, zona térmica, envolvente y carga financiera); y (d) recalibrar el flujo reproducible con futuras olas EBS empalmadas con Casen.
+1. Validez externa (T4): la EBS 2023 representa a todo el parque habitacional existente y no exclusivamente a vivienda nueva de Constructora Independencia.
+2. Posible movilidad residencial entre Casen 2022 y EBS 2023: la base no registra cambios de domicilio en el lapso de 7–13 meses entre ambas entrevistas.
+3. Poder explicativo individual acotado y sesgo de método común (common method bias): el pseudo-$R^2$ de McFadden del modelo base (`r num(r2_mcf[4], 2)`, y `r num(1 - ll_final / ll_nulo, 2)` en el PPO sin ponderar) y la exactitud fuera de muestra (`r num(eval_ppo$acc, 2)` % vs. `r num(ac_nul["mu"], 2)` % del nulo) reflejan factores omitidos relevantes (superficie útil, antigüedad, tipología constructiva, dividendo/arriendo) y el autorreporte simultáneo de deficiencias y satisfacción.
+4. Restricciones de admisibilidad PPO y celda vacía: `r length(descartadas)` variables permanecieron proporcionales por admisibilidad (especialmente ambiente comunal) y `r nombre(var_celda_vacia)` por su celda vacía estructural, que impide identificar efectos específicos por corte. Su categoría crítica, estimada sobre `r ent(n_hac_crit)` casos completos y con gradiente no monótono, entrega el mayor EMP del informe pero no constituye evidencia suficiente para orientar decisiones (Agresti, 2013; Instituto Nacional de Estadísticas, 2020).
+5. Casos completos y MNAR: aunque los contrastes condicionales ($p `r formato_p_txt(as.numeric(wald_y_cond$p))`$) y de sensibilidad ($\le `r num(max(abs(dif_predictores)), 2)`$ pp) respaldan casos completos, la no respuesta en seguridad nocturna se concentra en mayores de 80 años (`r num(pct_miss_h2c_mayor, 2)` %) y un componente MNAR nunca es completamente descartable.
+6. Diagnósticos auxiliares sin ponderar y condicionamiento de EMP: GVIF y AIC/BIC se calculan sin ponderar y la simulación de EMP condiciona en las covariables observadas.
+7. Carácter transversal y multiplicidad: al evaluar múltiples contrastes en una medición única, todas las estimaciones expresan asociaciones condicionales entre personas y viviendas con distintas características y no cambios antes-después de intervenir una vivienda.
 
-Implicancias éticas y sociales. Más allá del margen comercial, priorizar impermeabilización, aislación térmica y ventilación en vivienda DS19 y DS49 incide en la salud higrotérmica, el gasto energético y la calidad de vida de familias vulnerables y de sectores medios, donde la humedad y el frío se asocian con enfermedades respiratorias y deterioro patrimonial (Fuster-Farfán, 2021). En el plano territorial y comunicacional, el uso responsable exige evitar la estigmatización de regiones con mayor carga habitacional (interpretándolas como brechas estructurales de infraestructura y clima, no como juicios sobre sus comunidades) y respetar la Tabla `r tb("etica")`, sin atribuir a viviendas propias resultados del parque habitacional regional completo.
+Para avanzar desde inteligencia poblacional hacia decisiones óptimas de inversión, se proponen cuatro líneas de mejora futura:
+
+1. Cruzar reclamos de posventa por tipología con costos unitarios de mejora constructiva.
+2. Implementar seguimiento longitudinal (entrega, 12 y 24 meses) en viviendas DS19/DS49 para medir cambios efectivos antes y después de mejoras técnicas.
+3. Incorporar covariables estructurales ausentes en EBS 2023 (superficie, antigüedad, zona térmica, envolvente y carga financiera).
+4. Recalibrar el flujo reproducible con futuras olas EBS empalmadas con Casen.
+
+En materia de implicancias éticas y sociales, más allá del margen comercial, priorizar impermeabilización, aislación térmica y ventilación en vivienda DS19 y DS49 incide en la salud higrotérmica, el gasto energético y la calidad de vida de familias vulnerables y de sectores medios, donde la humedad y el frío se asocian con enfermedades respiratorias y deterioro patrimonial (Fuster-Farfán, 2021). En el plano territorial y comunicacional, el uso responsable exige evitar la estigmatización de regiones con mayor carga habitacional (interpretándolas como brechas estructurales de infraestructura y clima, no como juicios sobre sus comunidades) y respetar la Tabla `r tb("etica")`, sin atribuir a viviendas propias resultados del parque habitacional regional completo.
 
 ## Conclusiones
 
 1. Jerarquía constructiva clara y triangulada: bajo diseño muestral complejo y controlando por `r length(predictores)` factores de vivienda, hogar, entorno y región, las tres deficiencias constructivas con mayor asociación negativa sobre la satisfacción alta ($Y \ge 4$) son goteras, humedad o deterioro de cimientos (`r num(-emp_goteras, 2)` pp), haber pasado frío dentro de la vivienda (`r num(-emp_frio, 2)` pp) y escasez o falta de ventilación (`r num(-emp_ventil, 2)` pp). La convergencia con la ganancia predictiva de XGBoost, donde goteras/humedad representan el `r num(gain_goteras_viv, 2)` % del bloque vivienda y ningún indicador fuera de muestra otorga ventaja al ensamble no lineal sobre el PPO, confirma la solidez de esta priorización.
 2. Rigor del modelamiento ordinal bajo diseño: el modelo logit ordenado base incumple el supuesto de odds proporcionales en `r length(viola_diseno)` variables bajo muestreo complejo; la especificación PPO con `r length(liberadas)` variables liberadas corrige este incumplimiento ($p `r formato_p_txt(p_ppo_f)`$), garantiza probabilidades admisibles en toda la muestra y captura que la humedad penaliza con mayor fuerza el paso desde satisfacción simple hacia satisfacción total.
-3. Diagnóstico matizado del Maule: la Región del Maule exhibe la segunda mayor satisfacción alta observada de Chile (`r num(m_reg$cruda_alta, 2)` %, `r num_sig(dif_m_alta, 2)` pp sobre el resto del país) y la menor carga en el índice PPO (`r num(idx_ppo_map["Maule"], 2)` pp, puesto `r pos_ppo_map[regs_map == "Maule"]`/16; puesto `r pos_xgb_map[regs_map == "Maule"]`/16 en XGBoost con `r num(idx_xgb_map["Maule"], 2)` %). No obstante, una vez ajustada por composición habitacional y barrial, su ventaja se reduce a `r num_sig(brecha_adj_alta, 2)` pp (IC 95 % [`r num_sig(brecha_adj_inf, 2)`; `r num_sig(brecha_adj_sup, 2)`], estadísticamente incierta), no sobresale en *Totalmente satisfecho* y presenta un `r num(comp_maule["filtra"], 2)` % de adultos afectados por humedad o goteras.
+3. Diagnóstico matizado del Maule: la Región del Maule exhibe la segunda mayor satisfacción alta observada de Chile (`r num(m_reg$cruda_alta, 2)` %, `r num_sig(dif_m_alta, 2)` pp sobre el resto del país) pero, sobre las `r length(def_constructivas)` deficiencias constructivas de la vivienda, se ubica en el `r tramo_maule_def` del país tanto con pesos PPO (`r num(idx_ppo_map["Maule"], 2)` pp) como en XGBoost (`r num(idx_xgb_map["Maule"], 2)` %). Su paso al `r tramo_maule_amp` en el índice ampliado (`r num(idx_ppo_amp["Maule"], 2)` pp) se explica porque su carga de hacinamiento y tenencia pertenece al `r tramo_maule_noc` (`r num(aporte_noconstr["Maule"], 2)` pp) y no por un mejor estándar del producto construido. De igual modo, una vez ajustada por composición habitacional y barrial, su ventaja se reduce a `r num_sig(brecha_adj_alta, 2)` pp (IC 95 % [`r num_sig(brecha_adj_inf, 2)`; `r num_sig(brecha_adj_sup, 2)`], estadísticamente incierta), no sobresale en «Totalmente satisfecho» y presenta un `r num(comp_maule["filtra"], 2)` % de adultos afectados por humedad o goteras.
 4. Orientación accionable para Constructora Independencia: bajo los topes de precio de los programas DS19 y DS49, la diferenciación hacia la satisfacción total reside en validar con posventa y costos internos la inversión prioritaria en envolvente libre de humedad, aislación contra el frío y ventilación preventiva.
 
-`r if (knitr::is_latex_output()) "\\newpage"`
+`r if (knitr::is_latex_output()) "\\label{fin-cuerpo}\\newpage"`
 
 # Referencias {.unnumbered}
 
@@ -2652,6 +3148,8 @@ Ministerio de Desarrollo Social y Familia. (2024). *Encuesta de Bienestar Social
 
 Ministerio de Vivienda y Urbanismo. (s. f.). *Déficit habitacional en Chile*. Centro de Estudios, Ciudad y Territorio. <https://centrodeestudios.minvu.gob.cl/deficit-habitacional/>
 
+Nardo, M., Saisana, M., Saltelli, A., Tarantola, S., Hoffmann, A., y Giovannini, E. (2008). *Handbook on constructing composite indicators: Methodology and user guide*. OECD Publishing. <https://doi.org/10.1787/9789264043466-en>
+
 O'Brien, R. M. (2007). A caution regarding rules of thumb for variance inflation factors. *Quality & Quantity, 41*(5), 673–690. <https://doi.org/10.1007/s11135-006-9018-6>
 
 Ramadhan, N. G., y Putrada, A. G. (2023). XGBoost for predicting airline customer satisfaction based on computational efficient questionnaire. *International Journal on Information and Communication Technology (IJoICT), 9*(2), 120–136. <https://doi.org/10.21108/ijoict.v9i2.864>
@@ -2666,9 +3164,11 @@ Williams, R. (2016). Understanding and interpreting generalized ordered logit mo
 
 `r if (knitr::is_latex_output()) "\\par\\endgroup"`
 
-`r if (knitr::is_latex_output()) "\\newpage"`
+`r if (knitr::is_latex_output()) "\\label{fin-referencias}\\newpage"`
 
 # Anexo A. Tablas de apoyo y ecuación expandida del modelo PPO {.unnumbered}
+
+`r if (knitr::is_latex_output()) "\\label{inicio-anexos}"`
 
 Este anexo reúne las tablas diagnósticas, coeficientes completos y desgloses territoriales que respaldan los resultados resumidos en el cuerpo principal (numeradas con la letra A para diferenciarlas de las tablas principales).
 
@@ -2825,8 +3325,8 @@ t_cf <- data.frame(
   `Punto de corte` = etiq_umbrales,
   `Estimación (αₖ)` = num(ct_final[idx_cf, 1], 2),
   `Error estándar de diseño` = num(ct_final[idx_cf, 2], 2),
-  `IC 95 %` = paste0("[", num(ct_final[idx_cf, 1] - qt(0.975, gl_diseno) * ct_final[idx_cf, 2], 2),
-                     "; ", num(ct_final[idx_cf, 1] + qt(0.975, gl_diseno) * ct_final[idx_cf, 2], 2), "]"),
+  `IC 95 %` = fmt_ic_par(ct_final[idx_cf, 1] - qt(0.975, gl_diseno) * ct_final[idx_cf, 2],
+                         ct_final[idx_cf, 1] + qt(0.975, gl_diseno) * ct_final[idx_cf, 2], nulo = 0),
   check.names = FALSE, row.names = NULL)
   tabla(t_cf, paste0("Tabla ", tb("cortesfinal"), ". Puntos de corte del modelo PPO final bajo el diseño muestral complejo."),
       alinear = c("l", "r", "r", "r"), fija = TRUE)
@@ -2850,7 +3350,7 @@ t24 <- data.frame(
   Coef. = num(beta_f[i], 2),
   `EE` = num(ee_f[i], 2),
   `OR` = num(or_f[i], 2),
-  `IC 95 % (OR)` = paste0("[", num(or_inf[i], 2), "; ", num(or_sup[i], 2), "]"),
+  `IC 95 % (OR)` = fmt_ic_par(or_inf[i], or_sup[i], nulo = 1),
   `Valor p` = formato_p(p_f[i]),
   check.names = FALSE, row.names = NULL)
 t24 <- t24[order(match(t24$Bloque, orden_bloques), -abs(beta_f[i])), ]
@@ -2881,11 +3381,11 @@ t_deltalib <- data.frame(
   Umbral = paste("U", u_l),
   `Coef. (δₖ)` = num(beta_f[j], 2),
   `EE` = num(ee_f[j], 2),
-  `IC 95 %` = paste0("[", num(b_inf_l, 2), "; ", num(b_sup_l, 2), "]"),
+  `IC 95 %` = fmt_ic_par(b_inf_l, b_sup_l, nulo = 0),
   `Valor p` = formato_p(p_f[j]),
   check.names = FALSE, row.names = NULL)
 tabla(t_deltalib,
-      paste0("Tabla ", tb("deltalib"), ". Coeficientes en escala logit (δₖ), errores estándar de diseño e IC 95 % para las ocho variables liberadas del modelo PPO final (", n_delta_ppo, " parámetros)."),
+      paste0("Tabla ", tb("deltalib"), ". Coeficientes en escala logit (δₖ), errores estándar de diseño e IC 95 % para las ", length(liberadas), " variables liberadas del modelo PPO final (", n_delta_ppo, " parámetros)."),
       alinear = c("l", "l", "l", "c", "r", "r", "r", "r"), larga = TRUE, tamano = 6.8,
       anchos = list("1" = "3.8cm", "2" = "2.6cm", "3" = "2.3cm"))
 ```
@@ -2897,7 +3397,7 @@ t_empic <- data.frame(
   check.names = FALSE, stringsAsFactors = FALSE)
 for (k in 1:5) {
   t_empic[[c("Tot. ins.", "Insat.", "Indif.", "Satisf.", "Tot. sat.")[k]]] <- paste0(
-    num(M_emp[ord_emp, k], 2), " [", num(emp_cat_ic_inf[ord_emp, k], 2), "; ", num(emp_cat_ic_sup[ord_emp, k], 2), "]")
+    num(M_emp[ord_emp, k], 2), " ", fmt_ic_par(emp_cat_ic_inf[ord_emp, k], emp_cat_ic_sup[ord_emp, k], nulo = 0))
 }
 tabla(t_empic,
       paste0("Tabla ", tb("empic"), ". Intervalos de confianza al 95 % de diseño para los EMP en cada una de las cinco categorías individuales de satisfacción (en pp)."),
@@ -2905,7 +3405,7 @@ tabla(t_empic,
       anchos = list("1" = "2.5cm", "2" = "1.4cm"))
 ```
 
-```{r anexo-a22-particion3b}
+```{r anexo-a21-particion3b}
 t_part3b <- data.frame(
   `Subconjunto` = c("Entrenamiento (80 % UPM/estrato)", "Prueba (20 % UPM/estrato)", "Total casos completos"),
   `n` = c(ent(n_entrena), ent(n_prueba), ent(n_completos)),
@@ -2921,11 +3421,11 @@ tabla(t_part3b, paste0("Tabla ", tb("particion3b"), ". Partición entrenamiento-
       alinear = c("l", "r", "r", "r", "c", "c", "r", "r", "r"), fija = TRUE)
 ```
 
-```{r anexo-a23-regiones}
-idx_ppo_ord <- idx_ppo_map[tabla_reg$region]
-pos_ppo_ord <- pos_ppo_map[match(tabla_reg$region, regs_map)]
-idx_xgb_ord <- idx_xgb_map[tabla_reg$region]
-pos_xgb_ord <- pos_xgb_map[match(tabla_reg$region, regs_map)]
+```{r anexo-a22-regiones}
+idx_ppo_ord  <- idx_ppo_map[tabla_reg$region]
+terc_ppo_ord <- terc_ppo_map[tabla_reg$region]
+idx_xgb_ord  <- idx_xgb_map[tabla_reg$region]
+terc_xgb_ord <- terc_xgb_map[tabla_reg$region]
 
 t29 <- data.frame(
   `Pos.` = tabla_reg$pos_cruda_alta,
@@ -2933,12 +3433,28 @@ t29 <- data.frame(
   `n` = ent(tabla_reg$n_muestra),
   `Obs. Y ≥ 4 (%) [IC 95 %]` = paste0(num(tabla_reg$cruda_alta, 2), " [", num(tabla_reg$ic_inf_alta, 2), "; ", num(tabla_reg$ic_sup_alta, 2), "]"),
   `Aj. Y ≥ 4 (%) [IC 95 %]` = paste0(num(tabla_reg$adj_alta, 2), " [", num(tabla_reg$adj_alta_inf, 2), "; ", num(tabla_reg$adj_alta_sup, 2), "]"),
-  `Índice PPO (pp / #)` = paste0(num(idx_ppo_ord, 2), " (#", pos_ppo_ord, ")"),
-  `Índice XGB (% / #)` = paste0(num(idx_xgb_ord, 2), " (#", pos_xgb_ord, ")"),
+  `PPO (pp / tramo)` = paste0(num(idx_ppo_ord, 2), " (", terc_ppo_ord, ")"),
+  `XGB (% / tramo)` = paste0(num(idx_xgb_ord, 2), " (", terc_xgb_ord, ")"),
   check.names = FALSE, stringsAsFactors = FALSE)
-tabla(t29, paste0("Tabla ", tb("regiones"), ". Satisfacción alta observada, ajustada (con IC 95 %) e índices regionales de deficiencias PPO y XGBoost en las 16 regiones de Chile."),
-      alinear = c("c", "l", "r", "r", "r", "r", "r"), larga = TRUE, tamano = 6.2,
-      anchos = list("2" = "2.2cm"))
+tabla(t29, paste0("Tabla ", tb("regiones"), ". Satisfacción alta observada, ajustada (con IC 95 %) e índices regionales de deficiencias constructivas ponderados por PPO y por ganancia XGBoost en las 16 regiones de Chile (Pos. ordena la satisfacción observada; índices agrupados en terciles de carga Alta, Media y Baja)."),
+      alinear = c("c", "l", "r", "r", "r", "r", "r"), larga = TRUE, tamano = 5.9,
+      anchos = list("2" = "2.1cm"))
+```
+
+```{r anexo-a23-ampliado}
+ord_amp <- order(idx_ppo_amp, decreasing = TRUE)
+t_amp <- data.frame(
+  `Tramo amp.` = terc_ppo_amp[ord_amp],
+  `Región` = nom_es_map[ord_amp],
+  `Constructivo (pp / tramo)` = paste0(num(idx_ppo_map[ord_amp], 2), " (", terc_ppo_map[ord_amp], ")"),
+  `Ampliado (pp)` = num(idx_ppo_amp[ord_amp], 2),
+  `No constructivo (pp / tramo)` = paste0(num(aporte_noconstr[ord_amp], 2), " (", terc_noconstr[ord_amp], ")"),
+  `No constructivo (%)` = num(pct_noconstr[ord_amp], 1),
+  check.names = FALSE, stringsAsFactors = FALSE)
+rownames(t_amp) <- NULL
+tabla(t_amp, paste0("Tabla ", tb("ampliado"), ". Descomposición del índice regional ampliado con pesos PPO: carga de las ", length(def_constructivas), " deficiencias constructivas, carga aportada por los componentes no constructivos (hacinamiento y tenencia) y participación porcentual de estos últimos (regiones ordenadas de mayor a menor índice ampliado y clasificadas por terciles de carga Alta, Media y Baja)."),
+      alinear = c("c", "l", "r", "r", "r", "r"), larga = TRUE, tamano = 6.9,
+      anchos = list("2" = "2.5cm"))
 ```
 
 ```{r anexo-a24-interacciones}
@@ -2965,15 +3481,34 @@ t_inter <- data.frame(
   `gl` = sapply(pruebas_int, function(x) as.integer(x[[3]]$df)),
   `Estadístico F` = num(sapply(pruebas_int, function(x) as.numeric(x[[3]]$Ftest)), 2),
   `Valor p` = formato_p(p_int),
-  `Decisión (α = 0,05)` = ifelse(p_int < 0.05, "Diferencia significativa", "No se rechaza homogeneidad"),
+  `Decisión (α = 0,05)` = ifelse(p_int < 0.05, "Diferencia significativa",
+                                 ifelse(p_int < 0.06, "No se rechaza (evidencia marginal)", "No se rechaza homogeneidad")),
   check.names = FALSE)
-tabla(t_inter, paste0("Tabla ", tb("interacciones"), ". Pruebas de Wald bajo diseño de interacciones entre deficiencias y territorio, tenencia o ingreso en el modelo ordinal (verificación de los supuestos T1 a T3)."),
-      alinear = c("c", "l", "c", "r", "r", "l"), fija = TRUE)
+tabla(t_inter, paste0("Tabla ", tb("interacciones"), ". Pruebas de Wald bajo diseño de interacciones entre deficiencias y territorio, tenencia o ingreso en el modelo ordinal (evaluación de los supuestos T1 a T3)."),
+      alinear = c("c", "l", "c", "r", "r", "l"),
+      nota = paste0("Elaboración propia a partir de EBS 2023. En el contraste conjunto Maule × (Goteras, Frío, Arriendo) no se rechaza homogeneidad al 5 % con evidencia marginal (p ", formato_p_txt(as.numeric(w_mau_all$p)), "), atribuible a la interacción individual Maule × Arriendo (p ", formato_p_txt(as.numeric(w_mau_arr$p)), ")."),
+      fija = TRUE)
+```
+
+```{r anexo-a25-sensprio}
+t_sensprio <- data.frame(
+  `Deficiencia constructiva` = nombre(def_vars_orig),
+  `EMP [IC 95 %]` = tabla_priorizacion_df[["EMP nacional Y ≥ 4 (pp) [IC 95 %]"]],
+  `Corte 4,00 pp` = clasif_corte4,
+  `Corte 5,00 pp (base)` = clasif_base_corto,
+  `Corte 6,00 pp` = clasif_corte6,
+  `Prev. > mediana` = clasif_prev_estr,
+  check.names = FALSE, stringsAsFactors = FALSE)
+tabla(t_sensprio,
+      paste0("Tabla ", tb("sensprio"), ". Análisis de sensibilidad de la matriz de priorización gerencial frente a cortes alternativos de magnitud de EMP (4,00; 5,00 y 6,00 pp) y desigualdad estricta en la mediana de prevalencia del Maule (", num(med_prev_maule, 2), " %)."),
+      alinear = c("l", "r", "c", "c", "c", "c"),
+      nota = "Elaboración propia a partir de EBS 2023. En la última columna se mantiene el corte de 5,00 pp y se exige prevalencia estrictamente superior a la mediana regional.",
+      tamano = 7.4, fija = TRUE)
 ```
 
 ## Ecuación estimada completa del modelo PPO final (`r n_param_ppo` parámetros) {.unnumbered}
 
-En escala *logit* de la ecuación (11), el ajuste final se expresa como $\operatorname{logit}(\hat{\gamma}_{ik}) = \hat{\alpha}_k - (\hat{\eta}_{\text{prop}}(i) + \hat{\eta}_{\text{lib},k}(i))$, con puntos de corte $(\hat{\alpha}_1,\,\hat{\alpha}_2,\,\hat{\alpha}_3,\,\hat{\alpha}_4) = (`r sub(",", "{,}", num(ct_final[idx_cf[1], 1], 2))`;\ `r sub(",", "{,}", num(ct_final[idx_cf[2], 1], 2))`;\ `r sub(",", "{,}", num(ct_final[idx_cf[3], 1], 2))`;\ `r sub(",", "{,}", num(ct_final[idx_cf[4], 1], 2))`)$:
+En escala logit de la ecuación (11), el ajuste final se expresa como $\operatorname{logit}(\hat{\gamma}_{ik}) = \hat{\alpha}_k - (\hat{\eta}_{\text{prop}}(i) + \hat{\eta}_{\text{lib},k}(i))$, con puntos de corte $(\hat{\alpha}_1,\,\hat{\alpha}_2,\,\hat{\alpha}_3,\,\hat{\alpha}_4) = (`r sub(",", "{,}", num(ct_final[idx_cf[1], 1], 2))`;\ `r sub(",", "{,}", num(ct_final[idx_cf[2], 1], 2))`;\ `r sub(",", "{,}", num(ct_final[idx_cf[3], 1], 2))`;\ `r sub(",", "{,}", num(ct_final[idx_cf[4], 1], 2))`)$:
 
 ```{r ecuacion-eta, results = 'asis'}
 fmt_num_tex <- function(x) gsub(",", "{,}", num(x, 2))
@@ -3008,7 +3543,7 @@ envolver_terminos <- function(terms_vec, k_por_linea = 3L) {
 }
 
 if (knitr::is_latex_output()) cat("\\begingroup\\scriptsize\n")
-cat("$$\n\\begin{aligned}\n\\hat{\\eta}_{\\text{prop}}(i) &= \\text{(47 coeficientes proporcionales por bloque)} \\\\\n")
+cat(paste0("$$\n\\begin{aligned}\n\\hat{\\eta}_{\\text{prop}}(i) &= \\text{(", n_prop_ppo, " coeficientes proporcionales por bloque)} \\\\\n"))
 lineas_blq <- character(0)
 for (blq in orden_bloques) {
   sel_b <- which(unname(bloque_por_nombre[info_p$Variable]) == blq)
@@ -3022,7 +3557,7 @@ for (blq in orden_bloques) {
   lineas_blq <- c(lineas_blq, paste0("\\text{\\textbf{", blq, ":}}\\;&\\quad ", envolver_terminos(t_b, 3L)))
 }
 cat(paste(lineas_blq, collapse = " \\\\\n"), "\n\\end{aligned}\n$$\n\n")
-cat("$$\n\\begin{aligned}\n\\hat{\\eta}_{\\text{lib},k}(i) &= \\text{(64 coeficientes } (\\hat{\\delta}_1,\\,\\hat{\\delta}_2,\\,\\hat{\\delta}_3,\\,\\hat{\\delta}_4) \\text{ para } k=1,2,3,4\\text{)} \\\\\n")
+cat(paste0("$$\n\\begin{aligned}\n\\hat{\\eta}_{\\text{lib},k}(i) &= \\text{(", n_delta_ppo, " coeficientes } (\\hat{\\delta}_1,\\,\\hat{\\delta}_2,\\,\\hat{\\delta}_3,\\,\\hat{\\delta}_4) \\text{ para } k=1,2,3,4\\text{)} \\\\\n"))
 t_lib <- sapply(claves, function(cl) {
   vals <- sapply(1:4, function(kk) beta_f[j][clave == cl & u_l == kk])
   vec_str <- paste(sapply(vals, function(v) paste0(ifelse(v < 0, "-", "+"), fmt_num_tex(abs(v)))), collapse = ";\\,")
@@ -3089,9 +3624,9 @@ tabla(t_glos, paste0("Tabla ", tb("glosario"), ". Glosario técnico bilingüe (e
       anchos = list("1" = "3.1cm", "2" = "2.9cm", "3" = "8.7cm"))
 ```
 
-# Anexo C. Reproducibilidad y entorno computacional (Criterio C2) {.unnumbered}
+# Anexo C. Reproducibilidad, extensión y entorno computacional (Criterios A8 y C2) {.unnumbered}
 
-El presente documento constituye un flujo maestro reproducible en R Markdown (`Informe_Bienestar_Vivienda.Rmd`) con rutas relativas, semilla pseudoaleatoria única (`set.seed(2023)`), caché determinista para la depuración de microdatos (`01_base_preparada.rds`) y caché de `knitr` (`Informe_Bienestar_Vivienda_cache/`, activado mediante `usar_cache <- TRUE`) para los bloques de alto costo computacional (`t12-waldpo-calc`, `etapa3-modelo-final`, `etapa3-calculos`, `etapa3b-particion-y-ajuste` y `etapa3b-y-4-calculos`). Todas las cifras del texto, las `r length(orden_tablas)` tablas principales, las `r length(orden_anexo)` tablas anexas y las `r length(orden_figuras)` figuras se generan dinámicamente en R y coinciden de forma exacta con la presentación ejecutiva (`Presentacion_Hito_II.tex`). Para ejecutar una recompilación íntegra desde los microdatos originales (`../../Etapa_2_EDA/Base de datos/Base de datos EBS 2023.dta`), basta fijar `usar_cache_base <- FALSE` y `usar_cache <- FALSE` y ejecutar `rmarkdown::render("Informe_Bienestar_Vivienda.Rmd", output_format = "pdf_document")`.
+El presente documento constituye un flujo maestro reproducible en R Markdown (`Informe_Bienestar_Vivienda.Rmd`) con rutas relativas, semilla pseudoaleatoria única (`set.seed(2023)`), caché determinista para la depuración de microdatos (`01_base_preparada.rds`) y caché de `knitr` (`Informe_Bienestar_Vivienda_cache/`, activado mediante `usar_cache <- TRUE`) para los bloques de alto costo computacional (`t12-waldpo-calc`, `etapa3-modelo-final`, `etapa3-calculos`, `etapa3b-particion-y-ajuste` y `etapa3b-y-4-calculos`). Todas las cifras del texto, las `r length(orden_tablas)` tablas principales, las `r length(orden_anexo)` tablas anexas y las `r length(orden_figuras)` figuras se generan dinámicamente en R. `r if (knitr::is_latex_output()) "En cumplimiento del rango de 20 a 25 páginas exigido para el informe técnico sin portada, índice ni anexos (Criterio A8), el cuerpo principal abarca exactamente \\pageref*{fin-cuerpo} páginas numeradas (pp. 1–\\pageref*{fin-cuerpo}; \\pageref*{fin-referencias} páginas incluyendo Referencias en pp. 1–\\pageref*{fin-referencias}), excluyendo la portada institucional sin numerar, los índices preliminares (pp. i–\\pageref*{fin-indices}) y los Anexos A, B y C (pp. \\pageref*{inicio-anexos}–\\pageref*{fin-anexos})." else ""` Para ejecutar una recompilación íntegra desde los microdatos originales (`Base de datos EBS 2023.dta`, ubicado junto a este archivo), basta fijar `usar_cache_base <- FALSE` y `usar_cache <- FALSE` y ejecutar `rmarkdown::render("Informe_Bienestar_Vivienda.Rmd", output_format = "pdf_document")`.
 
 La Tabla `r tb("entorno")` registra el entorno computacional exacto obtenido dinámicamente mediante `sessionInfo()`.
 
@@ -3116,6 +3651,8 @@ tabla(t_ent, paste0("Tabla ", tb("entorno"), ". Entorno computacional y versione
       larga = TRUE, tamano = 7.4, convertir_dec = FALSE)
 ```
 
+`r if (knitr::is_latex_output()) "\\label{fin-anexos}"`
+
 
 ```{r exportacion-valores-clave, include=FALSE}
 # Cifras que el informe calcula y menciona en el texto, pero que no aparecen en
@@ -3130,10 +3667,12 @@ tabla(t_ent, paste0("Tabla ", tb("entorno"), ". Entorno computacional y versione
   brecha_ajustada_ic_inf     = brecha_adj_inf,
   brecha_ajustada_ic_sup     = brecha_adj_sup,
   brecha_ajustada_ee         = brecha_adj_ee,
-  pseudo_r2_mcfadden         = r2_mcf[4],
-  devianza_sin_explicar_pct  = 100 * (1 - r2_mcf[4]),
-  maule_humedad_pct          = comp_maule["filtra"],
-  resto_humedad_pct          = comp_resto["filtra"]
+  pseudo_r2_mcfadden            = r2_mcf[4],
+  devianza_sin_explicar_pct     = 100 * (1 - r2_mcf[4]),
+  maule_humedad_pct             = comp_maule["filtra"],
+  resto_humedad_pct             = comp_resto["filtra"],
+  pseudo_r2_mcfadden_ppo        = 1 - ll_final / ll_nulo,
+  devianza_sin_explicar_ppo_pct = 100 * (ll_final / ll_nulo)
 )
 
 .tf_valores <- data.frame(
@@ -3148,10 +3687,12 @@ tabla(t_ent, paste0("Tabla ", tb("entorno"), ". Entorno computacional y versione
     "Limite inferior del IC 95 % de la brecha ajustada (pp)",
     "Limite superior del IC 95 % de la brecha ajustada (pp)",
     "Error estandar de la brecha ajustada (pp)",
-    "Pseudo-R2 de McFadden del modelo PPO final",
-    "Porcentaje de la devianza del modelo nulo sin explicar",
+    "Pseudo-R2 de McFadden del modelo base M4 (sin ponderar)",
+    "Porcentaje de la devianza del modelo nulo sin explicar por M4 (sin ponderar)",
     "Adultos del Maule con goteras, humedad o deterioro (%)",
-    "Adultos del resto del pais con goteras, humedad o deterioro (%)"),
+    "Adultos del resto del pais con goteras, humedad o deterioro (%)",
+    "Pseudo-R2 de McFadden del modelo PPO final (sin ponderar)",
+    "Porcentaje de la devianza del modelo nulo sin explicar por PPO final (sin ponderar)"),
   stringsAsFactors = FALSE)
 
 .tf_csv(.tf_valores, file.path(dir_tf, "99_Valores_clave.csv"))
@@ -3163,7 +3704,7 @@ tabla(t_ent, paste0("Tabla ", tb("entorno"), ". Entorno computacional y versione
 # de graficos generadas y se copia lo que falte en "Tablas y Figuras/Figuras".
 # Solo la carpeta del formato que se esta compilando ahora: asi no se arrastran
 # graficos antiguos de otra salida (por ejemplo figure-html de un render previo).
-carpetas_fig <- dirname(knitr::opts_chunk$get("fig.path"))
+carpetas_fig <- sub("/+$", "", knitr::opts_chunk$get("fig.path"))
 carpetas_fig <- carpetas_fig[dir.exists(carpetas_fig)]
 for (cp in carpetas_fig) {
   for (f_ in list.files(cp, full.names = TRUE)) {
